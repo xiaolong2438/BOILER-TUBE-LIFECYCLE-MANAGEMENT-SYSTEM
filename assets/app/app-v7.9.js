@@ -1,6 +1,20 @@
 
 // ========== LOCAL DB (CSV 数据录入模块) ==========
-let userDB = JSON.parse(localStorage.getItem('boiler_user_db') || '{"events":[], "replacements":[]}');
+function readLocalUserDB() {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem('boiler_user_db') || 'null'); }
+  catch (error) { console.warn('[本机数据] 缓存无法读取，保留原值并等待云端恢复。'); }
+  const db = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+  const validRecord = record => record && typeof record === 'object' && !Array.isArray(record);
+  if(!Array.isArray(db.events) || !db.events.every(validRecord) || !Array.isArray(db.replacements) || !db.replacements.every(validRecord)) {
+    // 启动恢复出的空数组不代表用户删除；清除旧基线，首次保存也必须保留云端独有记录。
+    try { localStorage.removeItem('boiler_cloud_baseline:boiler_user_db'); } catch {}
+  }
+  return { ...db,
+    events: Array.isArray(db.events) ? db.events.filter(validRecord) : [],
+    replacements: Array.isArray(db.replacements) ? db.replacements.filter(validRecord) : [] };
+}
+let userDB = readLocalUserDB();
 /* 所有写入（含原地编辑）经 saveDB/云端/演示/材料变更在刷新前清空；
    数组身份/长度及按需助手的编码归一能力变化也会切换修订。 */
 let tubeDataRevision = 0;
@@ -88,11 +102,126 @@ function safeParseJson(raw, fallback) {
   try { return raw ? JSON.parse(raw) : fallback; } catch(err) { return fallback; }
 }
 const cloudSaveTimers = new Map();
-/* 云端并发控制：业务键用 updated_at 作乐观版本；冲突时自动并集合并，绝不静默覆盖。 */
+/* 云端并发控制：业务键用 updated_at 作乐观版本；按共同基线合并，无法确定时停止覆盖。 */
 const cloudRevisions = new Map();
 const cloudPendingValues = new Map();
 const cloudSaveChains = new Map();
+const cloudWriteEpochs = new Map();
+const cloudBaselines = new Map();
+const cloudMergeConflicts = new Map();
 const CLOUD_CONFLICT_KEYS = new Set(['boiler_user_db', 'boiler_material_library', 'boiler_design_drawings_meta']);
+function cloudValuesEqual(left, right) {
+  const canonical = value => Array.isArray(value) ? value.map(canonical)
+    : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
+  return JSON.stringify(canonical(left)) === JSON.stringify(canonical(right));
+}
+function validCloudValue(key, value) {
+  const records = rows => Array.isArray(rows) && rows.every(row => row && typeof row === 'object' && !Array.isArray(row));
+  if(key === 'boiler_user_db') return Boolean(value && !Array.isArray(value) && records(value.events) && records(value.replacements));
+  if(key === 'boiler_material_library') return records(value);
+  if(key === 'boiler_design_drawings_meta') return records(value) && value.every(row => Boolean(normalizeDrawingMeta(row)));
+  return true;
+}
+function readCloudBaseline(key) {
+  if(cloudBaselines.has(key)) return cloudBaselines.get(key);
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem('boiler_cloud_baseline:' + key) || 'null'); } catch {}
+  if(!saved || saved.version !== 1 || !validCloudValue(key, saved.value)) return null;
+  cloudBaselines.set(key, saved);
+  return saved;
+}
+function rememberCloudBaseline(key, value, updatedAt) {
+  if(!CLOUD_CONFLICT_KEYS.has(key) || !validCloudValue(key, value)) return;
+  // 深拷贝实际已读取/确认的快照，后续原地编辑不能改写共同基线。
+  const saved = JSON.parse(JSON.stringify({ version: 1, updatedAt: updatedAt || null, value }));
+  cloudBaselines.set(key, saved);
+  try { localStorage.setItem('boiler_cloud_baseline:' + key, JSON.stringify(saved)); }
+  catch {
+    // 旧基线会把远端有意回退误判成“未修改”，配额不足时也不能留下它。
+    try { localStorage.removeItem('boiler_cloud_baseline:' + key); } catch {}
+    console.warn('[云同步] 基线未能持久保存；下次启动将保守合并，不按本机时钟覆盖云端。');
+  }
+  cloudMergeConflicts.delete(key);
+  try { localStorage.removeItem('boiler_cloud_conflict:' + key); } catch {}
+}
+/* 三方合并只自动处理独立新增和可确定的字段修改；同字段冲突、身份碰撞、删改冲突都停止写入。 */
+function mergeCloudSnapshots(key, local, remote, baseline) {
+  const conflicts = [];
+  const mergeRecord = (left, right, before, path) => {
+    if(cloudValuesEqual(left, right)) return left;
+    if(baseline !== undefined && cloudValuesEqual(left, before)) return right;
+    if(baseline !== undefined && cloudValuesEqual(right, before)) return left;
+    if(left === undefined || right === undefined || before === undefined) {
+      if(left !== undefined && right !== undefined || before !== undefined) conflicts.push(path);
+      return left === undefined && before === undefined ? right : left;
+    }
+    const merged = Object.create(null);
+    for(const field of new Set([...Object.keys(left), ...Object.keys(right), ...Object.keys(before)])) {
+      let value;
+      if(cloudValuesEqual(left[field], right[field])) value = left[field];
+      else if(cloudValuesEqual(left[field], before[field])) value = right[field];
+      else if(cloudValuesEqual(right[field], before[field])) value = left[field];
+      else { conflicts.push(path + '.' + field); value = left[field]; }
+      if(value !== undefined) merged[field] = value;
+    }
+    return merged;
+  };
+  const mergeRows = (left, right, before, keyOf, path) => {
+    const index = (rows, side) => {
+      const map = new Map();
+      for(const row of rows || []) {
+        const identity = keyOf(row);
+        if(map.has(identity)) conflicts.push(path + '.' + identity + ':duplicate-' + side);
+        else map.set(identity, row);
+      }
+      return map;
+    };
+    const l = index(left, 'local'), r = index(right, 'remote'), b = index(before, 'baseline');
+    const rows = [];
+    for(const identity of new Set([...l.keys(), ...r.keys(), ...b.keys()])) {
+      const row = mergeRecord(l.get(identity), r.get(identity), b.get(identity), path + '.' + identity);
+      if(row !== undefined) rows.push(row);
+    }
+    return rows;
+  };
+  let value;
+  if(key === 'boiler_user_db') {
+    const metadata = input => Object.fromEntries(Object.entries(input || {}).filter(([field]) => field !== 'events' && field !== 'replacements'));
+    value = { ...mergeRecord(metadata(local), metadata(remote), baseline === undefined ? undefined : metadata(baseline), key),
+      events: mergeRows(local.events, remote.events, baseline?.events, cloudEventKey, 'events'),
+      replacements: mergeRows(local.replacements, remote.replacements, baseline?.replacements, cloudReplacementKey, 'replacements') };
+  } else {
+    const normalize = rows => key === 'boiler_design_drawings_meta' ? rows.map(normalizeDrawingMeta) : rows;
+    value = mergeRows(normalize(local), normalize(remote), baseline === undefined ? undefined : normalize(baseline),
+      key === 'boiler_material_library' ? materialKey : row => row.id, key);
+  }
+  return { value, conflicts };
+}
+function recordCloudMergeConflict(key, local, remote, baseline, conflicts) {
+  const saved = JSON.parse(JSON.stringify({ at: new Date().toISOString(), key, fields: conflicts, local, remote, baseline: baseline || null }));
+  cloudMergeConflicts.set(key, saved);
+  let persisted = false;
+  try { localStorage.setItem('boiler_cloud_conflict:' + key, JSON.stringify(saved)); persisted = true; } catch {}
+  showToast('云端与本机存在记录冲突，已停止覆盖并保留双方' + (persisted ? '副本。' : '内存副本（本机存储空间不足）。') + '请点击「导出同步冲突副本」备份后核对。', 'error', 15000);
+  return { ok: false, mergeConflict: true, conflicts };
+}
+function exportCloudConflictBackup() {
+  const conflicts = [...CLOUD_CONFLICT_KEYS].map(key => {
+    if(cloudMergeConflicts.has(key)) return cloudMergeConflicts.get(key);
+    try { return JSON.parse(localStorage.getItem('boiler_cloud_conflict:' + key) || 'null'); } catch { return null; }
+  }).filter(Boolean);
+  if(!conflicts.length) { showToast('当前没有待处理的云同步冲突。', 'info'); return; }
+  downloadBlob('云同步冲突备份_' + new Date().toISOString().slice(0,10) + '.json', JSON.stringify({ version: 1, conflicts }, null, 2), 'application/json;charset=utf-8;');
+}
+async function readCurrentCloudSnapshot(key) {
+  // 忽略本页并发写入完成前发出的旧GET，避免旧响应被误当成服务端删除。
+  for(let attempt = 0; attempt < 3; attempt++) {
+    const revision = cloudRevisions.get(key);
+    const remote = await cloudStorageRequest(key);
+    if(revision === cloudRevisions.get(key)) return remote ? { ...remote, localReadRevision: revision } : null;
+  }
+  return null;
+}
 let currentAuthSession = null;
 function cloudStorageEnabled() { return location.protocol.startsWith('http') && location.host && location.origin !== 'null'; }
 async function cloudStorageRequest(key, method = 'GET', value) {
@@ -115,14 +244,18 @@ async function cloudStorageWrite(key, value, options = {}) {
   const body = { value };
   if(Object.prototype.hasOwnProperty.call(options, 'baseUpdatedAt')) body.baseUpdatedAt = options.baseUpdatedAt;
   try {
+    const serialized = JSON.stringify(body);
     const response = await fetch(`${CLOUD_STORAGE_ENDPOINT}/${encodeURIComponent(key)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
+      body: serialized
     });
     const payload = await response.json().catch(() => null);
     if(response.ok && payload && payload.ok) {
-      if(payload.updatedAt) cloudRevisions.set(key, payload.updatedAt);
+      if(options.saveEpoch === undefined || options.saveEpoch === (cloudWriteEpochs.get(key) || 0)) {
+        if(payload.updatedAt) cloudRevisions.set(key, payload.updatedAt);
+        rememberCloudBaseline(key, JSON.parse(serialized).value, payload.updatedAt);
+      }
       return { ok: true, status: response.status, body: payload, updatedAt: payload.updatedAt };
     }
     if(response.status === 409) return { ok: false, conflict: true, status: 409, body: payload };
@@ -134,17 +267,34 @@ async function cloudStorageWrite(key, value, options = {}) {
     return { ok: false, networkError: true, error };
   }
 }
-/* 只问「这个键在不在云端」，不下载内容：同步图纸时避免把几十 MB 原图全拉一遍。 */
+/* 只问「这个键在不在云端」，不下载内容：同步图纸时避免把几十 MB 原图全拉一遍。
+   明确区分 404（不存在）与 401/403/5xx/断网（状态未知），未知时绝不盲目写回。 */
 async function cloudStorageProbe(key) {
-  if(!cloudStorageEnabled()) return null;
+  if(!cloudStorageEnabled()) return { found: null, status: null };
   try {
     const response = await fetch(`${CLOUD_STORAGE_ENDPOINT}/${encodeURIComponent(key)}?probe=1`);
-    if(response.status === 404) return false;
+    if(response.status === 404) return { found: false, status: 404 };
+    if(!response.ok) return { found: null, status: response.status };
     const payload = await response.json().catch(() => null);
-    return Boolean(response.ok && payload && payload.found === true);
+    if(payload && payload.found === true) return { found: true, status: response.status };
+    if(payload && payload.found === false) return { found: false, status: response.status };
+    return { found: null, status: response.status };
   } catch {
-    return null;
+    return { found: null, status: null };
   }
+}
+function describeCloudFailure(result, fallback = '网络异常') {
+  if(!result || typeof result !== 'object') return fallback;
+  if(result.mergeConflict) return '存在同步冲突，请先导出同步冲突副本';
+  if(result.unavailable) return '未连接云端';
+  if(result.networkError) return '网络中断';
+  const status = Number(result.status);
+  const serverMsg = result.body && typeof result.body.error === 'string' ? result.body.error.trim() : '';
+  if(status === 401) return 'HTTP 401（登录已失效，请重新登录）';
+  if(status === 403) return 'HTTP 403（当前账号无写入权限）';
+  if(status === 409) return 'HTTP 409（云端并发冲突）';
+  if(status) return serverMsg ? 'HTTP ' + status + '（' + serverMsg + '）' : 'HTTP ' + status;
+  return serverMsg || fallback;
 }
 function cloudEventContentKey(record) {
   return ['code', 'date', 'type', 'desc', 'spec', 'material', 'thickness', 'hardness']
@@ -168,7 +318,7 @@ function mergeCountNotice(addedFromCloud, conflicts) {
   if(conflicts) parts.push('同键冲突 ' + conflicts + ' 条保留本机版本');
   return parts.length ? '云端数据已自动合并：' + parts.join('，') + '。' : '';
 }
-/* 业务数据冲突：按稳定身份取并集，同键保留本机版本；不删除任何一侧的记录。 */
+/* 旧格式并集兼容工具；受保护业务键的同步与写入使用 mergeCloudSnapshots 三方合并。 */
 function mergeUserDBValues(local, remote) {
   const localRecords = local && typeof local === 'object' ? local : {};
   const remoteRecords = remote && typeof remote === 'object' ? remote : {};
@@ -261,7 +411,7 @@ function mergeCloudValue(key, local, remote) {
 function currentCloudValue(key) {
   if(key === 'boiler_user_db') return userDB;
   if(key === 'boiler_material_library') {
-    try { return JSON.parse(localStorage.getItem(MATERIAL_LIBRARY_KEY) || '[]'); } catch { return []; }
+    try { return JSON.parse(localStorage.getItem(MATERIAL_LIBRARY_KEY) || 'null'); } catch { return null; }
   }
   if(key === 'boiler_design_drawings_meta') return designDrawings;
   return null;
@@ -299,18 +449,47 @@ function notifyCloudMerge(key, merged) {
     }
   } catch (err) { /* 留痕失败不影响保存 */ }
 }
-async function saveCloudValueWithMerge(key, value, attempt = 0) {
+function enqueueCloudStorageWrite(key, operation) {
+  const previous = cloudSaveChains.get(key) || Promise.resolve();
+  const task = previous.catch(() => null).then(operation);
+  cloudSaveChains.set(key, task);
+  return task.finally(() => { if(cloudSaveChains.get(key) === task) cloudSaveChains.delete(key); });
+}
+function saveCloudValueWithMerge(key, value) {
+  // 图纸等直接保存和防抖队列使用同一条链；迟到的 ACK 不能倒退共同基线。
+  const epoch = cloudWriteEpochs.get(key) || 0;
+  return enqueueCloudStorageWrite(key, () => saveCloudValueAttempt(key, currentCloudValue(key), 0, epoch));
+}
+async function saveCloudValueAttempt(key, value, attempt = 0, epoch = cloudWriteEpochs.get(key) || 0) {
+  if(epoch !== (cloudWriteEpochs.get(key) || 0)) return { ok: false, cancelled: true };
+  if(!validCloudValue(key, value)) {
+    return recordCloudMergeConflict(key, value, null, readCloudBaseline(key), ['invalid-local-schema']);
+  }
   let base = cloudRevisions.get(key);
-  if(base === undefined) {
-    const remote = await cloudStorageRequest(key);
+  let baseline = readCloudBaseline(key);
+  if(base === undefined || !baseline || baseline.updatedAt !== base) {
+    const remote = await readCurrentCloudSnapshot(key);
+    if(epoch !== (cloudWriteEpochs.get(key) || 0)) return { ok: false, cancelled: true };
     if(remote === null) {
       console.warn('[云同步] 无法读取 ' + key + ' 的云端版本，已保留本机数据');
       return { ok: false, networkError: true };
     }
+    // 启动同步可能在 GET 等待期间接纳了更新快照，使用消费时的共同基线。
+    baseline = readCloudBaseline(key);
+    const remoteValue = remote.found ? remote.value : (key === 'boiler_user_db' ? { events: [], replacements: [] } : []);
+    if(!validCloudValue(key, remoteValue)) return recordCloudMergeConflict(key, currentCloudValue(key), remoteValue, baseline, ['invalid-remote-schema']);
+    const localValue = currentCloudValue(key);
+    if(!validCloudValue(key, localValue)) return recordCloudMergeConflict(key, localValue, remoteValue, baseline, ['invalid-local-schema']);
+    const merged = mergeCloudSnapshots(key, localValue, remoteValue, baseline?.value);
+    if(merged.conflicts.length) return recordCloudMergeConflict(key, currentCloudValue(key), remoteValue, baseline, merged.conflicts);
+    value = merged.value;
+    if(!cloudValuesEqual(currentCloudValue(key), value)) applyCloudValue(key, value);
     base = remote && remote.found ? (remote.updatedAt || null) : null;
     cloudRevisions.set(key, base);
+    rememberCloudBaseline(key, remoteValue, base);
   }
-  const result = await cloudStorageWrite(key, value, { baseUpdatedAt: base });
+  const result = await cloudStorageWrite(key, value, { baseUpdatedAt: base, saveEpoch: epoch });
+  if(epoch !== (cloudWriteEpochs.get(key) || 0)) return { ok: false, cancelled: true };
   if(result.ok) return result;
   if(!result.conflict) {
     if(result.networkError) console.warn('[云同步] ' + key + ' 写入失败，稍后重试', result.error);
@@ -322,35 +501,34 @@ async function saveCloudValueWithMerge(key, value, attempt = 0) {
     showToast('云端数据持续变更，已保留本机数据；请导出备份并刷新页面后重试。', 'error', 9000);
     return result;
   }
-  const remote = await cloudStorageRequest(key);
+  const remote = await readCurrentCloudSnapshot(key);
+  if(epoch !== (cloudWriteEpochs.get(key) || 0)) return { ok: false, cancelled: true };
   if(remote === null) {
     console.warn('[云同步] 冲突后无法读取云端 ' + key + '，已保留本机数据');
     return { ok: false, networkError: true };
   }
   const localValue = currentCloudValue(key);
-  if(!remote.found) {
-    cloudRevisions.set(key, null);
-    return saveCloudValueWithMerge(key, localValue, attempt + 1);
-  }
-  const merged = mergeCloudValue(key, localValue, remote.value);
+  const remoteValue = remote.found ? remote.value : (key === 'boiler_user_db' ? { events: [], replacements: [] } : []);
+  if(!validCloudValue(key, localValue)) return recordCloudMergeConflict(key, localValue, remoteValue, readCloudBaseline(key), ['invalid-local-schema']);
+  if(!validCloudValue(key, remoteValue)) return recordCloudMergeConflict(key, localValue, remoteValue, readCloudBaseline(key), ['invalid-remote-schema']);
+  const merged = mergeCloudSnapshots(key, localValue, remoteValue, readCloudBaseline(key)?.value);
+  if(merged.conflicts.length) return recordCloudMergeConflict(key, localValue, remoteValue, readCloudBaseline(key), merged.conflicts);
   applyCloudValue(key, merged.value);
   cloudRevisions.set(key, remote.updatedAt || null);
-  notifyCloudMerge(key, merged);
-  return saveCloudValueWithMerge(key, merged.value, attempt + 1);
+  rememberCloudBaseline(key, remoteValue, remote.updatedAt);
+  notifyCloudMerge(key, { notice: '云端更新已按共同基线合并，正在重试保存。', addedFromCloud: 0, conflicts: 0 });
+  return saveCloudValueAttempt(key, merged.value, attempt + 1, epoch);
 }
 function flushCloudStorageSave(key) {
   cloudSaveTimers.delete(key);
   const value = cloudPendingValues.get(key);
   cloudPendingValues.delete(key);
   if(value === undefined) return Promise.resolve();
-  const previous = cloudSaveChains.get(key) || Promise.resolve();
-  const task = previous.catch(() => null).then(() => CLOUD_CONFLICT_KEYS.has(key)
-    ? saveCloudValueWithMerge(key, value)
-    : cloudStorageWrite(key, value));
-  cloudSaveChains.set(key, task);
-  return task
-    .catch(error => console.warn('[云同步] 保存 ' + key + ' 失败', error))
-    .finally(() => { if(cloudSaveChains.get(key) === task) cloudSaveChains.delete(key); });
+  // 前一个任务可能已合并云端并替换本机对象；出队时读取当前值，不能再提交排队时的旧快照。
+  const task = CLOUD_CONFLICT_KEYS.has(key)
+    ? saveCloudValueWithMerge(key, currentCloudValue(key))
+    : enqueueCloudStorageWrite(key, () => cloudStorageWrite(key, value));
+  return task.catch(error => console.warn('[云同步] 保存 ' + key + ' 失败', error));
 }
 function queueCloudStorageSave(key, value) {
   if(!cloudStorageEnabled()) return;
@@ -361,75 +539,109 @@ function queueCloudStorageSave(key, value) {
 }
 async function bootstrapCloudStorage() {
   if(!cloudStorageEnabled()) return;
-  const [remoteUserDB, remoteMaterialLibrary, remoteDrawingMeta] = await Promise.all([
-    cloudStorageRequest('boiler_user_db'),
-    cloudStorageRequest('boiler_material_library'),
-    cloudStorageRequest(DESIGN_DRAWINGS_META_KEY)
+  let [remoteUserDB, remoteMaterialLibrary, remoteDrawingMeta] = await Promise.all([
+    readCurrentCloudSnapshot('boiler_user_db'),
+    readCurrentCloudSnapshot('boiler_material_library'),
+    readCurrentCloudSnapshot(DESIGN_DRAWINGS_META_KEY)
   ]);
-  if(remoteUserDB) cloudRevisions.set('boiler_user_db', remoteUserDB.found ? (remoteUserDB.updatedAt || null) : null);
-  if(remoteMaterialLibrary) cloudRevisions.set('boiler_material_library', remoteMaterialLibrary.found ? (remoteMaterialLibrary.updatedAt || null) : null);
-  if(remoteDrawingMeta) cloudRevisions.set(DESIGN_DRAWINGS_META_KEY, remoteDrawingMeta.found ? (remoteDrawingMeta.updatedAt || null) : null);
+  // 并行读取等待期间可能有保存 ACK；消费前再核对，不能把已确认新增当成云端删除。
+  for(let attempt = 0; remoteUserDB && remoteUserDB.localReadRevision !== cloudRevisions.get('boiler_user_db') && attempt < 3; attempt++) {
+    remoteUserDB = await readCurrentCloudSnapshot('boiler_user_db');
+  }
+  if(remoteUserDB && remoteUserDB.localReadRevision !== cloudRevisions.get('boiler_user_db')) remoteUserDB = null;
   let changed = false;
   let conflictNotice = '';
   const localRaw = localStorage.getItem('boiler_user_db') || '';
-  const localAt = Date.parse(localStorage.getItem(LOCAL_DB_AT_KEY) || '') || 0;
-
-  if(remoteUserDB?.found && remoteUserDB.value && typeof remoteUserDB.value === 'object') {
-    const remoteRaw = JSON.stringify(remoteUserDB.value);
-    const remoteAt = parseCloudTime(remoteUserDB.updatedAt);
+  if(remoteUserDB) {
+    const remoteValue = remoteUserDB.found ? remoteUserDB.value : { events: [], replacements: [] };
     const localDB = safeParseJson(localRaw, null);
-    const localCount = localDB ? ((localDB.events || []).length + (localDB.replacements || []).length) : 0;
-    const remoteCount = ((remoteUserDB.value.events || []).length + (remoteUserDB.value.replacements || []).length);
-    const differs = Boolean(localRaw) && localRaw !== remoteRaw;
-    if(differs && localAt > remoteAt + 2000) {
-      /* 本机比云端新：保留本机并排队上传，避免被旧版本冲掉 */
-      queueCloudStorageSave('boiler_user_db', userDB);
-      conflictNotice = '本机数据比云端新（本机 ' + localCount + ' 条 / 云端 ' + remoteCount + ' 条），已保留本机版本并排队上传。';
+    const localCacheUsable = validCloudValue('boiler_user_db', localDB);
+    if(!validCloudValue('boiler_user_db', remoteValue)) {
+      recordCloudMergeConflict('boiler_user_db', userDB, remoteValue, readCloudBaseline('boiler_user_db'), ['invalid-remote-schema']);
     } else {
-      if(differs && localCount > 0) {
-        localStorage.setItem(DB_BACKUP_KEY, JSON.stringify({
-          at: new Date().toISOString(),
-          reason: 'cloud-newer',
-          remoteUpdatedAt: remoteUserDB.updatedAt || '',
-          data: localDB
-        }));
-        conflictNotice = '云端数据比本机新（本机 ' + localCount + ' 条 / 云端 ' + remoteCount +
-          ' 条），已载入云端版本；本机原数据已备份到本地，可在「维护记录」查看这条记录。';
+      const baseline = readCloudBaseline('boiler_user_db');
+      const merged = localCacheUsable
+        ? mergeCloudSnapshots('boiler_user_db', userDB, remoteValue, baseline?.value)
+        : { value: remoteValue, conflicts: [] };
+      if(merged.conflicts.length) {
+        recordCloudMergeConflict('boiler_user_db', userDB, remoteValue, baseline, merged.conflicts);
+      } else {
+        const nextRaw = JSON.stringify(merged.value);
+        let cached = false;
+        try {
+          if(localRaw && localRaw !== nextRaw) {
+            localStorage.setItem(DB_BACKUP_KEY, JSON.stringify({
+              at: new Date().toISOString(),
+              reason: localCacheUsable ? 'cloud-three-way-merge' : 'local-cache-invalid',
+              remoteUpdatedAt: remoteUserDB.updatedAt || '',
+              data: localDB,
+              ...(!localCacheUsable ? { raw: localRaw } : {})
+            }));
+          }
+          if(localRaw !== nextRaw) localStorage.setItem('boiler_user_db', nextRaw);
+          cached = true;
+        } catch {
+          recordCloudMergeConflict('boiler_user_db', userDB, remoteValue, baseline, ['local-cache-write-failed']);
+          showToast('本机缓存或备份写入失败，已暂停该项同步；请导出备份并检查浏览器存储空间。', 'error', 12000);
+        }
+        if(cached) {
+          if(localRaw && localRaw !== nextRaw) conflictNotice = localCacheUsable
+            ? '本机与云端数据已按共同基线合并，本机原数据已备份。'
+            : '本机缓存格式异常，已备份原始内容并从云端恢复数据。';
+          if(!cloudValuesEqual(userDB, merged.value)) { userDB = merged.value; changed = true; }
+          cloudRevisions.set('boiler_user_db', remoteUserDB.found ? (remoteUserDB.updatedAt || null) : null);
+          rememberCloudBaseline('boiler_user_db', remoteValue, cloudRevisions.get('boiler_user_db'));
+          if(!cloudValuesEqual(merged.value, remoteValue)) queueCloudStorageSave('boiler_user_db', userDB);
+        }
       }
-      if(localRaw !== remoteRaw) {
-        userDB = remoteUserDB.value;
-        localStorage.setItem('boiler_user_db', remoteRaw);
-        changed = true;
-      }
-      localStorage.setItem(LOCAL_DB_AT_KEY, new Date(remoteAt || Date.now()).toISOString());
     }
   }
-  if(remoteMaterialLibrary?.found && Array.isArray(remoteMaterialLibrary.value)) {
+  for(let attempt = 0; remoteMaterialLibrary && remoteMaterialLibrary.localReadRevision !== cloudRevisions.get('boiler_material_library') && attempt < 3; attempt++) {
+    remoteMaterialLibrary = await readCurrentCloudSnapshot('boiler_material_library');
+  }
+  if(remoteMaterialLibrary && remoteMaterialLibrary.localReadRevision !== cloudRevisions.get('boiler_material_library')) remoteMaterialLibrary = null;
+  if(remoteMaterialLibrary) {
     const localMatRaw = localStorage.getItem('boiler_material_library') || '';
-    const remoteMatRaw = JSON.stringify(remoteMaterialLibrary.value);
-    if(localMatRaw && localMatRaw !== remoteMatRaw) {
-      localStorage.setItem(MATERIAL_BACKUP_KEY, JSON.stringify({
-        at: new Date().toISOString(),
-        reason: 'cloud-newer',
-        data: localMatRaw
-      }));
+    const localValue = safeParseJson(localMatRaw, null);
+    const remoteValue = remoteMaterialLibrary.found ? remoteMaterialLibrary.value : [];
+    const baseline = readCloudBaseline('boiler_material_library');
+    if(!validCloudValue('boiler_material_library', remoteValue)) {
+      recordCloudMergeConflict('boiler_material_library', localValue, remoteValue, baseline, ['invalid-remote-schema']);
+    } else {
+      const merged = validCloudValue('boiler_material_library', localValue)
+        ? mergeCloudSnapshots('boiler_material_library', localValue, remoteValue, baseline?.value)
+        : { value: remoteValue, conflicts: [] };
+      if(merged.conflicts.length) recordCloudMergeConflict('boiler_material_library', localValue, remoteValue, baseline, merged.conflicts);
+      else {
+        const remoteMatRaw = JSON.stringify(merged.value);
+        let cached = false;
+        try {
+          if(localMatRaw !== remoteMatRaw) {
+            if(localMatRaw) localStorage.setItem(MATERIAL_BACKUP_KEY, JSON.stringify({ at: new Date().toISOString(), reason: 'cloud-three-way-merge', data: localMatRaw }));
+            localStorage.setItem('boiler_material_library', remoteMatRaw);
+            changed = true;
+          }
+          cached = true;
+        } catch {
+          recordCloudMergeConflict('boiler_material_library', localValue, remoteValue, baseline, ['local-cache-write-failed']);
+          showToast('材料库缓存或备份写入失败，已暂停该项同步；请导出备份并检查浏览器存储空间。', 'error', 12000);
+        }
+        if(cached) {
+          cloudRevisions.set('boiler_material_library', remoteMaterialLibrary.found ? (remoteMaterialLibrary.updatedAt || null) : null);
+          rememberCloudBaseline('boiler_material_library', remoteValue, cloudRevisions.get('boiler_material_library'));
+          if(!cloudValuesEqual(merged.value, remoteValue)) queueCloudStorageSave('boiler_material_library', merged.value);
+        }
+      }
     }
-    if(localMatRaw !== remoteMatRaw) {
-      localStorage.setItem('boiler_material_library', remoteMatRaw);
-      changed = true;
-    }
-  }
-  if(remoteUserDB?.found === false && ((userDB.events || []).length || (userDB.replacements || []).length)) {
-    queueCloudStorageSave('boiler_user_db', userDB);
-  }
-  if(remoteMaterialLibrary?.found === false) {
-    const localMaterials = JSON.parse(localStorage.getItem('boiler_material_library') || '[]');
-    if(Array.isArray(localMaterials) && localMaterials.length) queueCloudStorageSave('boiler_material_library', localMaterials);
   }
   /* 旧格式图纸键仅在元数据键不存在时读取一次，避免每次启动下载数 MB base64 */
   const remoteLegacyDrawings = remoteDrawingMeta?.found === false
     ? await cloudStorageRequest(DESIGN_DRAWINGS_KEY)
     : null;
+  for(let attempt = 0; remoteDrawingMeta && remoteDrawingMeta.localReadRevision !== cloudRevisions.get(DESIGN_DRAWINGS_META_KEY) && attempt < 3; attempt++) {
+    remoteDrawingMeta = await readCurrentCloudSnapshot(DESIGN_DRAWINGS_META_KEY);
+  }
+  if(remoteDrawingMeta && remoteDrawingMeta.localReadRevision !== cloudRevisions.get(DESIGN_DRAWINGS_META_KEY)) remoteDrawingMeta = null;
   await syncDesignDrawingsFromCloud(remoteDrawingMeta, remoteLegacyDrawings);
   if(changed) invalidateTubeViews();
   if(conflictNotice) {
@@ -441,71 +653,127 @@ async function bootstrapCloudStorage() {
     } catch(err) { /* 留痕失败不影响主流程 */ }
   }
 }
-/* 图纸元数据/内容分离后：启动只同步元数据；旧格式内容逐张上传，全部成功后才写元数据。
-   按 id 并集合并，同 id 以本机为准；本机删除/改名不跨设备回滚。 */
+/* 图纸元数据按共同基线合并；同字段或删改冲突停写。
+   旧格式内容先校验并按缺失条件上传，全部成功且元数据确认后才清理旧缓存。 */
 async function syncDesignDrawingsFromCloud(remoteMeta, remoteLegacy) {
   if(!remoteMeta) return; /* 网络失败：保持本机现状 */
-  const localList = (Array.isArray(designDrawings) ? designDrawings : []).map(normalizeDrawingMeta).filter(Boolean);
-  const remoteList = remoteMeta.found === true && Array.isArray(remoteMeta.value)
-    ? remoteMeta.value.map(normalizeDrawingMeta).filter(Boolean)
-    : [];
+  const key = DESIGN_DRAWINGS_META_KEY;
+  const startIds = new Set((Array.isArray(designDrawings) ? designDrawings : []).map(item => item.id));
+  const legacyRaw = JSON.stringify(legacyLocalDrawings);
+  let observedRevision = Object.prototype.hasOwnProperty.call(remoteMeta, 'localReadRevision')
+    ? remoteMeta.localReadRevision : cloudRevisions.get(key);
+  if(!validCloudValue(key, designDrawings) || (remoteMeta.found && !validCloudValue(key, remoteMeta.value))) {
+    recordCloudMergeConflict(key, designDrawings, remoteMeta.value, readCloudBaseline(key), ['invalid-drawing-schema']);
+    return;
+  }
   const legacyItems = [];
   if(Array.isArray(legacyLocalDrawings)) legacyItems.push(...legacyLocalDrawings);
   if(remoteLegacy && remoteLegacy.found === true && Array.isArray(remoteLegacy.value)) {
     remoteLegacy.value.forEach(item => { if(item && typeof item.data === 'string') legacyItems.push(item); });
   }
-  const migrated = [];
+  const legacyById = new Map();
   for(const item of legacyItems) {
     const meta = normalizeDrawingMeta(item);
-    if(!meta || !DRAWING_DATA_RE.test(String(item.data || ''))) continue;
-    const stored = await cloudStorageWrite(drawingContentKey(meta.id), item.data);
+    if(!meta || !DRAWING_DATA_RE.test(String(item.data || ''))) {
+      showToast('旧格式图纸存在无法校验的条目，已保留原缓存，请核对后重试。', 'warn', 9000);
+      return;
+    }
+    const prior = legacyById.get(meta.id);
+    if(prior && (!cloudValuesEqual(prior.meta, meta) || prior.data !== item.data)) {
+      recordCloudMergeConflict(key, designDrawings, remoteMeta.value, readCloudBaseline(key), ['legacy-drawing-identity-collision:' + meta.id]);
+      return;
+    }
+    legacyById.set(meta.id, { meta, data: item.data });
+  }
+  const migrated = [];
+  for(const { meta, data } of legacyById.values()) {
+    // 旧源不能覆写同 ID 已存在的新格式内容；并发迁移相同文件可安全复用。
+    const contentKey = drawingContentKey(meta.id);
+    const current = await cloudStorageRequest(contentKey);
+    if(!current) {
+      showToast('图纸原图状态尚未确认，已保留旧缓存，请检查网络后重试。', 'warn', 9000);
+      return;
+    }
+    if(current.found && current.value !== data) {
+      recordCloudMergeConflict(key, designDrawings, remoteMeta.value, readCloudBaseline(key), ['legacy-drawing-content-conflict:' + meta.id]);
+      return;
+    }
+    let stored = current.found ? { ok: true } : await cloudStorageWrite(contentKey, data, { baseUpdatedAt: null });
+    if(stored.conflict) {
+      const existing = await cloudStorageRequest(contentKey);
+      if(existing?.found && existing.value === data) stored = { ok: true };
+      else {
+        recordCloudMergeConflict(key, designDrawings, remoteMeta.value, readCloudBaseline(key), ['legacy-drawing-content-conflict:' + meta.id]);
+        return;
+      }
+    }
     if(!stored.ok) {
       showToast('图纸内容尚未全部同步到云端，已保留本机数据；下次启动会重试。', 'warn', 9000);
       return;
     }
     migrated.push(meta);
   }
-  const merged = localList.slice();
-  const ids = new Set(merged.map(item => item.id));
+  // 内容迁移有异步等待：不能用开始时的元数据覆盖这期间已确认的新增、改名或删除。
+  for(let attempt = 0; observedRevision !== cloudRevisions.get(key) && attempt < 3; attempt++) {
+    remoteMeta = await readCurrentCloudSnapshot(key);
+    if(!remoteMeta) return;
+    observedRevision = remoteMeta.localReadRevision;
+  }
+  if(observedRevision !== cloudRevisions.get(key)) return;
+  const remoteList = remoteMeta.found ? remoteMeta.value : [];
+  const baseline = readCloudBaseline(key);
+  if(!validCloudValue(key, designDrawings) || !validCloudValue(key, remoteList)) {
+    recordCloudMergeConflict(key, designDrawings, remoteList, baseline, ['invalid-drawing-schema']);
+    return;
+  }
+  const localList = designDrawings.map(normalizeDrawingMeta);
+  const candidate = localList.slice();
+  const ids = new Set(candidate.map(item => item.id));
+  const baselineIds = new Set((baseline?.value || []).map(item => item.id));
   migrated.forEach(meta => {
-    if(ids.has(meta.id)) return;
-    merged.push(meta);
+    if(ids.has(meta.id) || startIds.has(meta.id) || baselineIds.has(meta.id)) return;
+    candidate.push(meta);
     ids.add(meta.id);
   });
-  const remoteIds = new Set(remoteList.map(item => item.id));
-  let addedFromCloud = 0;
-  remoteList.forEach(meta => {
-    if(ids.has(meta.id)) return;
-    merged.push(meta);
-    ids.add(meta.id);
-    remoteIds.add(meta.id);
-    addedFromCloud += 1;
-  });
-  const localOnly = merged.filter(item => !remoteIds.has(item.id));
-  const previousRaw = JSON.stringify(localList);
-  const nextRaw = JSON.stringify(merged);
-  if(previousRaw !== nextRaw) designDrawings = merged;
+  const merged = mergeCloudSnapshots(key, candidate, remoteList, baseline?.value);
+  if(merged.conflicts.length) {
+    recordCloudMergeConflict(key, candidate, remoteList, baseline, merged.conflicts);
+    return;
+  }
+  try { localStorage.setItem(key, JSON.stringify(merged.value)); }
+  catch {
+    recordCloudMergeConflict(key, candidate, remoteList, baseline, ['local-drawing-cache-write-failed']);
+    showToast('图纸缓存写入失败，已暂停图纸同步并保留旧缓存，请检查浏览器存储空间。', 'error', 12000);
+    return;
+  }
+  designDrawings = merged.value;
+  cloudRevisions.set(key, remoteMeta.found ? (remoteMeta.updatedAt || null) : null);
+  rememberCloudBaseline(key, remoteList, cloudRevisions.get(key));
   renderDesignDrawings();
-  if(!addedFromCloud && !localOnly.length && !migrated.length) return;
-  if(remoteMeta.found !== true || localOnly.length || migrated.length) {
+  if(!cloudValuesEqual(merged.value, remoteList.map(normalizeDrawingMeta))) {
     const persisted = await persistDrawingMeta();
     if(!persisted.ok) {
       showToast('图纸列表已在本机更新，但云端保存未确认；请检查网络后重试。', 'warn', 9000);
       return;
     }
-  } else {
-    try { localStorage.setItem(DESIGN_DRAWINGS_META_KEY, nextRaw); } catch (err) {}
-    renderDesignDrawings();
   }
-  if(migrated.length) {
-    try { localStorage.removeItem(DESIGN_DRAWINGS_KEY); } catch (err) {}
-    legacyLocalDrawings = null;
+  if(migrated.length && JSON.stringify(legacyLocalDrawings) === legacyRaw) {
+    try { localStorage.removeItem(DESIGN_DRAWINGS_KEY); legacyLocalDrawings = null; } catch (err) {}
   }
-  const parts = [];
-  if(addedFromCloud) parts.push('云端新增 ' + addedFromCloud + ' 张');
-  if(localOnly.length) parts.push('本机 ' + localOnly.length + ' 张已补推');
-  if(migrated.length) parts.push('旧格式迁移 ' + migrated.length + ' 张');
-  showToast('受热面图纸已同步：' + parts.join('，') + '，共 ' + designDrawings.length + ' 张。', 'ok', 8000);
+  if(!cloudValuesEqual(localList, designDrawings) || migrated.length) {
+    const previousIds = new Set(localList.map(item => item.id));
+    const remoteIds = new Set(remoteList.map(item => item.id));
+    const mergedIds = new Set(designDrawings.map(item => item.id));
+    const addedFromCloud = remoteList.filter(item => !previousIds.has(item.id) && mergedIds.has(item.id)).length;
+    const localOnly = candidate.filter(item => !remoteIds.has(item.id) && mergedIds.has(item.id)).length;
+    const parts = [];
+    if(addedFromCloud) parts.push('云端新增 ' + addedFromCloud + ' 张');
+    if(localOnly) parts.push('本机 ' + localOnly + ' 张已补推');
+    if(migrated.length) parts.push('旧格式迁移 ' + migrated.length + ' 张');
+    showToast('受热面图纸已按共同基线同步：' + parts.join('，') + '，共 ' + designDrawings.length + ' 张。', 'ok', 8000);
+  }
+  /* 后台静默补传：只针对本机已有原图/缩略图缓存、而云端确实缺失（404）的当前图纸条目。 */
+  if(typeof repairLocalDrawingAssets === 'function') repairLocalDrawingAssets().catch(() => null);
 }
 async function loadAuthSession() {
   if(!cloudStorageEnabled()) return;
@@ -522,6 +790,8 @@ async function loadAuthSession() {
     if(userEl && session.username) userEl.textContent = `账号：${session.username}${session.role === 'admin' ? '（管理员）' : ''}`;
     const resetTab = document.getElementById('password-tab-reset');
     if(resetTab) resetTab.hidden = session.role !== 'admin';
+    /* 若 bootstrapCloudStorage 先于 loadAuthSession 完成，拿到可写会话后再触发一次静默补传 */
+    if(typeof repairLocalDrawingAssets === 'function') repairLocalDrawingAssets().catch(() => null);
   } catch {
     currentAuthSession = null;
     const userEl = document.getElementById('auth-user');
@@ -670,6 +940,29 @@ function parseCSVLine(line) {
     } else { current += char; }
   }
   result.push(current); return result;
+}
+/* 必须在完整文本上解析：导出的带引号字段可以包含逗号、引号和多行检测结论。 */
+function parseCSVRows(text) {
+  const rows = [];
+  let row = [], cell = '', inQuotes = false;
+  for(let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if(char === '"') {
+      if(inQuotes && text[i + 1] === '"') { cell += '"'; i++; }
+      else inQuotes = !inQuotes;
+    } else if(char === ',' && !inQuotes) {
+      row.push(cell); cell = '';
+    } else if((char === '\n' || char === '\r') && !inQuotes) {
+      row.push(cell);
+      if(row.some(value => value.trim() !== '')) rows.push(row);
+      row = []; cell = '';
+      if(char === '\r' && text[i + 1] === '\n') i++;
+    } else cell += char;
+  }
+  if(inQuotes) throw new Error('CSV 引号未闭合');
+  row.push(cell);
+  if(row.some(value => value.trim() !== '')) rows.push(row);
+  return rows;
 }
 function csvEscape(value) { return `"${String(value ?? '').replace(/"/g, '""')}"`; }
 function saveDB() { localStorage.setItem('boiler_user_db', JSON.stringify(userDB)); localStorage.setItem(LOCAL_DB_AT_KEY, new Date().toISOString()); queueCloudStorageSave('boiler_user_db', userDB); invalidateTubeViews(); if(typeof nudgeDemoToggleOnce === 'function') nudgeDemoToggleOnce(); if(typeof applyDemoDataToggle === 'function') applyDemoDataToggle(); }
@@ -953,9 +1246,21 @@ function sameTubeMeasurement(a, b) {
   const pa = parseTubeCode(a), pb = parseTubeCode(b);
   return normalizedTubeCode(a) === normalizedTubeCode(b) || Boolean(pa && pb && pa.partKind === pb.partKind && tubePositionKey(a) === tubePositionKey(b));
 }
-function isExactInspectionDate(value) {
+function isExactInspectionDate(value, precision) {
   const text = String(value || '');
-  return /^\d{4}-\d{2}-\d{2}$/.test(text) && Number.isFinite(new Date(text).getTime());
+  const declared = String(precision || '').trim().toLowerCase();
+  if(declared && !['日', '天', 'day', 'date', '日精度', '完整日期', '年月日', 'yyyy-mm-dd'].includes(declared)) return false;
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false;
+  const date = new Date(text + 'T00:00:00.000Z');
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === text;
+}
+function inspectionDateYear(value) {
+  if(!isExactInspectionDate(value)) return null;
+  const observedAt = Date.parse(value + 'T00:00:00.000Z');
+  const year = Number(value.slice(0, 4));
+  const start = Date.parse(String(year).padStart(4, '0') + '-01-01T00:00:00.000Z');
+  const end = Date.parse(String(year + 1).padStart(4, '0') + '-01-01T00:00:00.000Z');
+  return year + (observedAt - start) / (end - start);
 }
 /* 编码即管位永久身份：全部历史都挂在同一编码下；更换边界之后才算当前这根管的证据。 */
 function tubeEvidenceEvents(code) {
@@ -986,6 +1291,17 @@ function syncReplacementBoilerFromCode() {
   const select = document.getElementById('dm-rep-boiler');
   if(boiler && select) select.value = boiler;
 }
+/* ts 同时用于编辑、删除和云端去重；同毫秒连续写入及导入后的时钟回拨也不能复用。 */
+function nextTubeRecordTimestamp() {
+  let next = Date.now();
+  for(const records of [userDB.events, userDB.replacements]) {
+    for(const record of records) {
+      const ts = Number(record.ts);
+      if(Number.isFinite(ts)) next = Math.max(next, Math.floor(ts) + 1);
+    }
+  }
+  return next;
+}
 function addUserEvent() {
   let boiler = document.getElementById('dm-boiler').value;
   let code = normalizedTubeCode(document.getElementById('dm-code').value.trim().toUpperCase());
@@ -1003,7 +1319,7 @@ function addUserEvent() {
   if(boiler && codeBoiler && codeBoiler !== boiler) { showToast('所选机组与管段编码开头不一致，请核对。', 'warn'); return; }
   const normalized = normalizeCodeDirection(code);
   if(normalized) code = normalized.code;
-  const newEvent = {boiler, code, spec, material, thickness, hardness, type, date, desc, ts: Date.now()};
+  const newEvent = {boiler, code, spec, material, thickness, hardness, type, date, desc, ts: nextTubeRecordTimestamp()};
   userDB.events.push(newEvent);
   saveDB();
   mlog('create', { record: newEvent, source: 'manual' });
@@ -1025,10 +1341,11 @@ function addReplacement() {
   if(normalizedOld) oldCode = normalizedOld.code;
   const normalizedNew = normalizeCodeDirection(newCode);
   if(normalizedNew) newCode = normalizedNew.code;
-  const newReplacement = {boiler, oldCode, newCode, reason, date, ts: Date.now()};
+  const ts = nextTubeRecordTimestamp();
+  const newReplacement = {boiler, oldCode, newCode, reason, date, ts};
   userDB.replacements.push(newReplacement);
-  userDB.events.push({boiler, code: oldCode, type: '报废更换', date, desc: `更换为 ${newCode}，原因：${reason}`, ts: Date.now()});
-  userDB.events.push({boiler, code: newCode, type: '安装投运', date, desc: `替换 ${oldCode}，继承历史`, ts: Date.now()});
+  userDB.events.push({boiler, code: oldCode, type: '报废更换', date, desc: `更换为 ${newCode}，原因：${reason}`, ts: ts + 1});
+  userDB.events.push({boiler, code: newCode, type: '安装投运', date, desc: `替换 ${oldCode}，继承历史`, ts: ts + 2});
   saveDB();
   mlog('replace', { record: newReplacement, source: 'manual' });
   showToast(normalizedOld || normalizedNew ? '更换登记成功（编码已按规范方向归一）' : '更换登记成功', 'ok');
@@ -1336,6 +1653,8 @@ function renderReplacementTable() {
   const typeFilter = getDmTypeFilter();
   const dateRange = getDmDateFilter();
   const all = [...userDB.replacements].filter(r => dmDateInScope(r.date, dateRange) && !typeFilter && dmRowInScope(replacementBoiler(r), [r.oldCode, r.newCode], filter, sys, codeQuery)).sort((a,b) => b.ts - a.ts);
+  // renderDataManagerTables 已刷新事件筛选缓存；图与两张记录表共用分页前的完整结果。
+  window.BTWorkloadViz?.renderMonthly(dmResultCache?.rows || [], all, { boiler: filter, sys, codeQuery, typeFilter, dateRange });
   const manage = canManageTubeData();
   tbody.innerHTML = all.map(r => {
     const action = manage
@@ -1582,9 +1901,8 @@ function importCSV(event) {
   reader.onload = function(e) {
     try {
       const text = e.target.result;
-      const lines = text.split(/\r?\n/).filter(line => line.trim() !== '');
-      if (lines.length < 2) { showToast('CSV 文件为空', 'warn'); return; }
-      const rawRows = lines.map(parseCSVLine);
+      const rawRows = parseCSVRows(text);
+      if (rawRows.length < 2) { showToast('CSV 文件为空', 'warn'); return; }
       const result = importLifecycleRows(rawRows, { batchFilter: getBatchBoilerFilter(), fileName: file.name });
       showToast(`导入完成：新增事件 ${result.importedEvents} 条、更换 ${result.importedReplacements} 条${result.updatedEvents ? `、更新同源记录 ${result.updatedEvents} 条` : ''}，跳过重复 ${result.skippedDuplicates} 条${result.skippedMismatch ? `、机组不匹配 ${result.skippedMismatch} 条` : ''}${result.normalizedCount ? `、方向归一 ${result.normalizedCount} 条` : ''}`, 'ok', 6000);
     } catch (err) {
@@ -1669,8 +1987,17 @@ function clearLocalData() {
   if(!confirm(warn)) return;
   if(!confirm('请再次确认：仅清理本机缓存，云端共享数据保持不变。')) return;
   backupLocalData();
+  // 清缓存不能让此前排队的保存读到空库，并把它当作用户删除同步出去。
+  const key = 'boiler_user_db';
+  cloudWriteEpochs.set(key, (cloudWriteEpochs.get(key) || 0) + 1);
+  clearTimeout(cloudSaveTimers.get(key));
+  cloudSaveTimers.delete(key);
+  cloudPendingValues.delete(key);
+  cloudBaselines.delete(key);
+  cloudRevisions.delete(key);
   try {
     localStorage.removeItem('boiler_user_db');
+    localStorage.removeItem('boiler_cloud_baseline:' + key);
     localStorage.removeItem(LOCAL_DB_AT_KEY);
     localStorage.removeItem(DB_BACKUP_KEY);
   } catch (err) { /* 存储不可用时继续清内存 */ }
@@ -2238,10 +2565,11 @@ function validateCodeAgainstRules(code) {
   if(!rule || !rule.comps.includes(parsed.comp)) return null;
   return { ...parsed, rule };
 }
-function classifyWarningLevel(text, status = '') {
-  const value = `${text || ''} ${status || ''}`.toLowerCase();
-  if(status === 'danger' || /爆管|泄漏|报废|更换|danger|high|蠕变损伤[6-9]\d|壁厚减薄至\s*[0-3]\.?[0-9]?/.test(value)) return 'HIGH';
-  if(status === 'warn' || /warn|medium|预警|关注|减薄|腐蚀|蠕变|金相|裂纹|超标|发现异物|氧化皮|不合格/.test(value)) return 'MEDIUM';
+function classifyWarningLevel(text, status = '', parsedFindings) {
+  if(status === 'danger') return 'HIGH';
+  const findings = Array.isArray(parsedFindings) ? parsedFindings : classifyInspectionFindings({ desc: String(text || '') });
+  if(findings.some(finding => finding.assertion === 'confirmed' && ['爆管', '泄漏', '报废', '更换'].includes(finding.keyword))) return 'HIGH';
+  if(status === 'warn' || findings.some(finding => finding.assertion !== 'negated')) return 'MEDIUM';
   return 'INFO';
 }
 function warningClass(level) {
@@ -2261,15 +2589,6 @@ function collectRetiredTubeCodes() {
 function isRetiredTubeCode(code, retiredCodes = collectRetiredTubeCodes()) {
   return retiredCodes.has(code) || retiredCodes.has(normalizedTubeCode(code));
 }
-const DASHBOARD_SURFACE_HEALTH = [
-  { sys: 'SLB', name: '水冷壁', score: 88, unit1: 1, unit2: -1, meta: '磨损/腐蚀' },
-  { sys: 'DGRQ', name: '低温过热器', score: 76, unit1: 2, unit2: -2, meta: '积灰/低温腐蚀' },
-  { sys: 'DPGRQ', name: '全大屏过热器', score: 68, unit1: 1, unit2: -3, meta: '结渣/夹持管' },
-  { sys: 'PSGRQ', name: '屏式过热器', score: 71, unit1: 2, unit2: -2, meta: '高温腐蚀' },
-  { sys: 'GGRQ', name: '高温过热器', score: 58, unit1: 2, unit2: -5, meta: '蠕变/氧化皮' },
-  { sys: 'GZRQ', name: '高温再热器', score: 52, unit1: 3, unit2: -6, meta: '减薄/烟温偏差' },
-  { sys: 'SMQ', name: '省煤器', score: 82, unit1: 1, unit2: -2, meta: '冲刷/低温腐蚀' }
-];
 let dashboardUnit = localStorage.getItem('boiler_dashboard_unit') || 'all';
 function codeMatchesDashboardUnit(code, unit = dashboardUnit) {
   if(unit === 'all') return true;
@@ -2281,7 +2600,8 @@ function getDashboardUnitLabel(unit = dashboardUnit) {
   return unit === 'all' ? '全厂' : `${unit}#机组`;
 }
 function getDashboardScopedWarnings(limit = 6) {
-  return collectDashboardWarnings({ limit: 100 }).filter(item => codeMatchesDashboardUnit(item.code)).slice(0, limit);
+  const rows = window.getWallSurfaceRisk?.(dashboardUnit)?.warnings ?? [];
+  return rows.filter(item => codeMatchesDashboardUnit(item.code)).slice(0, limit);
 }
 function setDashboardUnit(unit) {
   dashboardUnit = ['1', '2'].includes(String(unit)) ? String(unit) : 'all';
@@ -2289,20 +2609,28 @@ function setDashboardUnit(unit) {
   document.querySelectorAll('#dashboard-unit-switch button').forEach(btn => btn.classList.toggle('active', btn.dataset.unit === dashboardUnit));
   syncDashboardSnapshot();
   renderDashboardWarnings();
+  runLLMVisualAnalysis();
 }
 /* 待处置任务/风险信号的短结果：部位（弯头/管子）+ 关键结论（如 弯头氧化皮），完整明细悬停可见 */
-function shortEventResult(event) {
+function shortEventResult(event, parsedFindings) {
   const tail = /-([QW])(?:\d{1,3})?$/.exec(String(event.code || '').trim().toUpperCase());
   const partLabel = tail ? (tail[1] === 'W' ? '弯头' : '管子') : '';
   const text = `${event.type || ''} ${event.desc || ''} ${event.result || ''}`;
+  const findings = Array.isArray(parsedFindings) ? parsedFindings : classifyInspectionFindings(event);
+  const confirmed = findings.filter(finding => finding.assertion === 'confirmed');
+  const pending = findings.filter(finding => finding.assertion === 'uncertain');
   const keywords = [['氧化皮', '氧化皮'], ['裂纹', '裂纹'], ['泄漏', '泄漏'], ['不合格', '不合格'], ['异物', '异物'], ['腐蚀', '腐蚀'], ['减薄', '减薄']];
   for (const [needle, label] of keywords) {
-    if (text.indexOf(needle) >= 0) return partLabel + label;
+    if (confirmed.some(finding => finding.keyword.includes(needle))) return partLabel + label + (pending.length ? '（另有待核实项）' : '');
   }
+  if(confirmed.length) return partLabel + confirmed[0].keyword;
+  if(pending.length) return partLabel + '待核实：' + [...new Set(pending.map(finding => finding.keyword))].join('、');
   if (/测厚/.test(text)) {
     const thickness = event.thickness !== undefined && event.thickness !== null && event.thickness !== '' ? ` ${event.thickness}mm` : '';
     return partLabel + '测厚' + thickness;
   }
+  const negated = findings.filter(finding => finding.assertion === 'negated');
+  if(negated.length) return partLabel + '未见' + [...new Set(negated.map(finding => finding.keyword))].join('、');
   return partLabel + (String(event.type || '').trim() || '检查记录');
 }
 function collectDashboardWarnings(options = {}) {
@@ -2319,10 +2647,13 @@ function collectDashboardWarnings(options = {}) {
   const localWarnings = userDB.events
     .filter(event => !isRetiredTubeCode(event.code, retiredCodes))
     .map(event => {
-      const level = classifyWarningLevel(`${event.type} ${event.desc}`, '');
-      return { code: event.code, level, source: '本地录入', text: `${event.date} ${event.type} · ${event.desc}`, short: shortEventResult(event), sort: level === 'HIGH' ? 0 : level === 'MEDIUM' ? 1 : 2, ts: event.ts || 0 };
+      const findings = classifyInspectionFindings(event);
+      const level = classifyWarningLevel('', '', findings);
+      const reviewRequired = findings.some(finding => finding.assertion === 'uncertain');
+      const detail = [event.desc, event.inspectionResult, event.result].filter(Boolean).join('；');
+      return { code: event.code, level, reviewRequired, source: '本地录入', text: `${event.date} ${event.type} · ${detail}`, short: shortEventResult(event, findings), sort: level === 'HIGH' ? 0 : level === 'MEDIUM' ? 1 : 2, ts: event.ts || 0 };
     })
-    .filter(item => item.level !== 'INFO' || /测厚|检验|评估|金相|蠕变|腐蚀|减薄/.test(item.text));
+    .filter(item => item.reviewRequired || item.level !== 'INFO' || /测厚|检验|评估|金相|蠕变|腐蚀|减薄/.test(item.text));
   const measuredWarnings = [...new Set(userDB.events.map(event => event.code))]
     .filter(code => !isRetiredTubeCode(code, retiredCodes))
     .map(code => {
@@ -2397,167 +2728,6 @@ function collectDashboardTasks(limit = 4) {
   cache.derived.set(cacheKey, result);
   return result;
 }
-function getDashboardSurfaceHealth(unit = dashboardUnit) {
-  return DASHBOARD_SURFACE_HEALTH.map(item => {
-    const delta = unit === '1' ? item.unit1 : unit === '2' ? item.unit2 : 0;
-    return { ...item, score: Math.max(35, Math.min(96, item.score + delta)) };
-  });
-}
-function getDashboardTrendStats(warnings = getDashboardScopedWarnings(100), unit = dashboardUnit) {
-  const surfaces = getDashboardSurfaceHealth(unit);
-  const avg = surfaces.reduce((sum, item) => sum + item.score, 0) / surfaces.length;
-  const highCount = warnings.filter(item => item.level === 'HIGH').length;
-  const mediumCount = warnings.filter(item => item.level === 'MEDIUM').length;
-  const penalty = highCount * 1.8 + mediumCount * 0.8;
-  const base = unit === '1' ? [74, 76, 79, 82] : unit === '2' ? [62, 64, 66, 69] : [68, 72, 76, 80];
-  const series = base.map((value, index) => {
-    const weighted = value * 0.7 + avg * 0.3 - penalty * (index === base.length - 1 ? 1 : 0.45);
-    return Math.round(Math.max(45, Math.min(96, weighted)));
-  });
-  const current = series[series.length - 1];
-  const previous = series[series.length - 2];
-  return { current, previous, delta: current - previous, highCount, mediumCount, series, labels: unit === 'all' ? ['2021/22A修', '2023/24C修', '2025/26C修', '当前'] : [...MAINTENANCE_UNIT_BASELINES[unit].historyLabels, '当前'] };
-}
-function buildDashboardTrendChart(stats = getDashboardTrendStats()) {
-  const svg = document.getElementById('dashboardTrendChart');
-  if(!svg) return;
-  const values = stats.series;
-  const labels = stats.labels || ['2018', '2020', '2022', '当前'];
-  const width = 520, height = 284;
-  const pad = { left: 38, right: 18, top: 22, bottom: 32 };
-  const plotW = width - pad.left - pad.right;
-  const plotH = height - pad.top - pad.bottom;
-  const minVal = 45, maxVal = 95;
-  const x = index => pad.left + (index / Math.max(1, values.length - 1)) * plotW;
-  const y = value => pad.top + plotH - ((value - minVal) / (maxVal - minVal)) * plotH;
-  const points = values.map((value, index) => [x(index), y(value), value]);
-  const line = points.map((point, index) => `${index === 0 ? 'M' : 'L'} ${point[0].toFixed(1)} ${point[1].toFixed(1)}`).join(' ');
-  const area = `${line} L ${points[points.length - 1][0].toFixed(1)} ${pad.top + plotH} L ${points[0][0].toFixed(1)} ${pad.top + plotH} Z`;
-  const grid = [50, 60, 70, 80, 90].map(value => {
-    const yy = y(value);
-    return `<line x1="${pad.left}" y1="${yy}" x2="${width - pad.right}" y2="${yy}" stroke="var(--chart-grid)" stroke-opacity="0.12" /><text x="${pad.left - 9}" y="${yy + 4}" text-anchor="end" fill="var(--chart-label)" font-size="10">${value}</text>`;
-  }).join('');
-  const labelEls = labels.map((label, index) => `<text x="${x(index)}" y="${height - 12}" text-anchor="middle" fill="var(--chart-label)" font-size="10">${label}</text>`).join('');
-  const dots = points.map((point, index) => {
-    const isLast = index === points.length - 1;
-    return `<circle cx="${point[0]}" cy="${point[1]}" r="${isLast ? 5 : 3.6}" fill="${isLast ? 'var(--chart-dot-fill)' : 'var(--chart-accent)'}" stroke="var(--chart-accent-2)" stroke-width="${isLast ? 2.5 : 1.6}"${isLast ? ' filter="url(#dashboardTrendGlow)"' : ''}><title>${labels[index]} ${point[2]}%</title></circle>`;
-  }).join('');
-  svg.innerHTML = `<defs>
-    <linearGradient id="dashboardTrendFill" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" style="stop-color:var(--chart-accent)" stop-opacity="0.34" />
-      <stop offset="70%" style="stop-color:var(--chart-accent)" stop-opacity="0.06" />
-      <stop offset="100%" style="stop-color:var(--chart-accent)" stop-opacity="0" />
-    </linearGradient>
-    <linearGradient id="dashboardTrendLine" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" style="stop-color:var(--chart-accent-2)" /><stop offset="100%" style="stop-color:var(--chart-accent-2)" />
-    </linearGradient>
-    <filter id="dashboardTrendGlow"><feGaussianBlur stdDeviation="2.2" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-  </defs>
-  <rect x="0" y="0" width="${width}" height="${height}" fill="transparent" />
-  ${grid}
-  <line x1="${pad.left}" y1="${pad.top + plotH}" x2="${width - pad.right}" y2="${pad.top + plotH}" stroke="var(--chart-grid)" stroke-opacity="0.24" />
-  <path d="${area}" fill="url(#dashboardTrendFill)" />
-  <path d="${line}" fill="none" stroke="url(#dashboardTrendLine)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" filter="url(#dashboardTrendGlow)" />
-  ${dots}
-  ${labelEls}
-  <text x="${pad.left}" y="16" fill="var(--chart-title)" font-size="12" font-weight="700">综合健康度趋势</text>
-  <text x="${width - pad.right}" y="16" text-anchor="end" fill="${stats.delta >= 0 ? 'var(--chart-green)' : 'var(--chart-red)'}" font-size="12" font-weight="700">${stats.delta >= 0 ? '+' : ''}${stats.delta}%</text>
-  <g id="dashboardTrendHover" opacity="0" pointer-events="none">
-    <line y1="${pad.top}" y2="${pad.top + plotH}" stroke="var(--chart-hover-line)" stroke-width="1" stroke-dasharray="3 3" />
-    <circle r="5" fill="var(--chart-dot-fill)" stroke="var(--chart-accent-2)" stroke-width="2" filter="url(#dashboardTrendGlow)" />
-    <g id="dashboardTrendTip">
-      <rect rx="5" ry="5" fill="var(--chart-tip-bg)" stroke="var(--chart-tip-stroke)" stroke-width="1" width="86" height="40" />
-      <text id="dashboardTrendTipVal" x="43" y="18" text-anchor="middle" fill="var(--chart-tip-val)" font-size="15" font-weight="700"></text>
-      <text id="dashboardTrendTipLbl" x="43" y="32" text-anchor="middle" fill="var(--chart-label)" font-size="10"></text>
-    </g>
-  </g>
-  <rect id="dashboardTrendHit" x="0" y="0" width="${width}" height="${height}" fill="transparent" style="cursor:crosshair" />`;
-  const hover = svg.querySelector('#dashboardTrendHover');
-  const hit = svg.querySelector('#dashboardTrendHit');
-  if(hover && hit) {
-    const cross = hover.querySelector('line');
-    const marker = hover.querySelector('circle');
-    const tip = svg.querySelector('#dashboardTrendTip');
-    const tipRect = tip.querySelector('rect');
-    const tipVal = svg.querySelector('#dashboardTrendTipVal');
-    const tipLbl = svg.querySelector('#dashboardTrendTipLbl');
-    const tipW = 86, tipH = 40;
-    const moveTo = (index) => {
-      const px = points[index][0], py = points[index][1];
-      cross.setAttribute('x1', px); cross.setAttribute('x2', px);
-      marker.setAttribute('cx', px); marker.setAttribute('cy', py);
-      tipVal.textContent = `${points[index][2]}%`;
-      tipLbl.textContent = labels[index];
-      let tx = px - tipW / 2;
-      tx = Math.max(pad.left, Math.min(width - pad.right - tipW, tx));
-      const ty = Math.max(2, py - tipH - 12);
-      tipRect.setAttribute('x', tx); tipRect.setAttribute('y', ty);
-      tipVal.setAttribute('x', tx + tipW / 2); tipVal.setAttribute('y', ty + 18);
-      tipLbl.setAttribute('x', tx + tipW / 2); tipLbl.setAttribute('y', ty + 32);
-      hover.setAttribute('opacity', '1');
-    };
-    const nearestIndex = (evt) => {
-      const rect = svg.getBoundingClientRect();
-      const vx = ((evt.clientX - rect.left) / rect.width) * width;
-      let best = 0, bestD = Infinity;
-      points.forEach((p, i) => { const d = Math.abs(p[0] - vx); if(d < bestD) { bestD = d; best = i; } });
-      return best;
-    };
-    hit.addEventListener('mousemove', (evt) => moveTo(nearestIndex(evt)));
-    hit.addEventListener('mouseleave', () => hover.setAttribute('opacity', '0'));
-    hit.addEventListener('touchstart', (evt) => {
-      if(evt.touches.length) moveTo(nearestIndex(evt.touches[0]));
-    }, { passive: true });
-    hit.addEventListener('touchmove', (evt) => {
-      if(evt.touches.length) moveTo(nearestIndex(evt.touches[0]));
-      evt.preventDefault();
-    }, { passive: false });
-    hit.addEventListener('touchend', () => setTimeout(() => hover.setAttribute('opacity', '0'), 1600));
-  }
-}
-function renderDashboardSurfaceList() {
-  const box = document.getElementById('dashboardSurfaceList');
-  if(!box) return;
-  const surfaces = getDashboardSurfaceHealth().sort((a, b) => a.score - b.score).slice(0, 5);
-  box.innerHTML = surfaces.map(item => {
-    const tone = item.score < 60 ? 'danger' : item.score < 75 ? 'warn' : 'ok';
-    return `<button type="button" class="surface-item ${tone}" onclick="openComponentLifecycle('${escapeHTML(item.sys)}','${escapeHTML(item.name)}')">
-      <span class="surface-name">${escapeHTML(item.name)} · ${escapeHTML(item.sys)}</span>
-      <span class="surface-bar"><span style="width:${item.score}%"></span></span>
-      <span class="surface-score">${item.score}%</span>
-      <span class="surface-meta">${escapeHTML(item.meta)}</span>
-    </button>`;
-  }).join('');
-}
-function renderDashboardHealthCore(stats) {
-  const ring = document.getElementById('dashboardHealthRing');
-  const value = document.getElementById('dashboard-overall-health');
-  const right = document.getElementById('dashboardCoreRightMetrics');
-  if(!ring || !value || !right) return;
-  const health = Math.max(0, Math.min(100, Number(stats.current) || 0));
-  const tone = health < 60 ? 'var(--danger)' : health < 75 ? 'var(--warn)' : 'var(--ok)';
-  ring.style.setProperty('--health-value', health);
-  ring.style.setProperty('--health-color', tone);
-  ring.setAttribute('aria-label', `综合健康度 ${health}%`);
-  if(window.__healthRaf) cancelAnimationFrame(window.__healthRaf);
-  const startVal = Number(value.dataset.raw) || 0;
-  value.textContent = `${health}%`;
-  value.dataset.raw = health;
-  if(!window.matchMedia('(prefers-reduced-motion: reduce)').matches && startVal !== health) {
-    const startTime = performance.now();
-    const duration = 900;
-    const step = now => {
-      const t = Math.min(1, (now - startTime) / duration);
-      const eased = 1 - Math.pow(1 - t, 3);
-      value.textContent = `${Math.round(startVal + (health - startVal) * eased)}%`;
-      if(t >= 1) { value.textContent = `${health}%`; return; }
-      window.__healthRaf = requestAnimationFrame(step);
-    };
-    window.__healthRaf = requestAnimationFrame(step);
-  }
-  right.style.display = 'contents';
-  right.innerHTML = `<div class="health-side-metric hl" style="--metric-color:${stats.delta >= 0 ? 'var(--ok)' : 'var(--danger)'};grid-column:1;grid-row:1;align-self:center"><span>较上次检修</span><strong>${stats.delta >= 0 ? '+' : '-'}${stats.delta}%</strong></div><div class="health-side-metric" style="--metric-color:var(--ok);grid-column:3;grid-row:1;align-self:center"><span>生命周期闭环率</span><strong>83%</strong></div>`;
-}
 function syncDashboardSnapshot() {
   if(deferViewRender('dashboard')) return;
   const updateTime = document.getElementById('dashboard-update-time');
@@ -2576,28 +2746,11 @@ function syncDashboardSnapshot() {
   if(eventCount) eventCount.textContent = `${scopedEvents.length} 条`;
   const replacementCount = document.getElementById('dq-replacement-count');
   if(replacementCount) replacementCount.textContent = `${scopedReplacements.length} 条`;
-  const warnings = getDashboardScopedWarnings(100);
-  const highCount = warnings.filter(item => item.level === 'HIGH').length;
-  const mediumCount = warnings.filter(item => item.level === 'MEDIUM').length;
-  const trendStats = getDashboardTrendStats(warnings);
-  renderDashboardHealthCore(trendStats);
-  const ledgerStats = tubeLedgerMatrixStats();
-  const ledgerCount = dashboardUnit === 'all' ? ledgerStats.total * 2 : ledgerStats.total;
+  const coverage = getDashboardInspectionCoverage(dashboardUnit);
+  const ledgerCount = coverage.total;
   const leftUnit = document.getElementById('dashboard-left-unit');
   if(leftUnit) leftUnit.textContent = unitLabel;
-  /* 左栏指标卡（换管评估/超期未检复测）由 renderHeroTasks 随任务数据统一赋值；
-     顶部 KPI 仍按风险等级计数，与右栏风险信号同一口径 */
-  const highKpi = document.getElementById('dashboard-high-risk-count-kpi');
-  if(highKpi) highKpi.textContent = highCount.toLocaleString();
-  const warnKpi = document.getElementById('dashboard-warn-risk-count-kpi');
-  if(warnKpi) warnKpi.textContent = mediumCount.toLocaleString();
-  const healthNote = document.getElementById('dashboard-overall-health-note');
-  if(healthNote) healthNote.textContent = dashboardUnit === 'all' ? '全厂主要受热面综合口径' : `${unitLabel}主要受热面综合口径`;
-  const deltaEl = document.getElementById('dashboard-overall-delta');
-  if(deltaEl) {
-    deltaEl.textContent = `${trendStats.delta >= 0 ? '+' : ''}${trendStats.delta}%`;
-    deltaEl.style.color = trendStats.delta >= 0 ? 'var(--ok)' : 'var(--danger)';
-  }
+  window.BTOperationalCharts?.renderDashboard(coverage, window.getWallSurfaceRisk?.(dashboardUnit), dashboardUnit);
   const ledgerEl = document.getElementById('dashboard-ledger-count');
   if(ledgerEl) ledgerEl.textContent = ledgerCount.toLocaleString();
   const overhaulEl = document.getElementById('dashboard-next-overhaul');
@@ -2611,8 +2764,6 @@ function syncDashboardSnapshot() {
   document.querySelectorAll('[data-dashboard-boiler]').forEach(item => {
     item.style.display = dashboardUnit === 'all' || item.dataset.dashboardBoiler === dashboardUnit ? '' : 'none';
   });
-  buildDashboardTrendChart(trendStats);
-  renderDashboardSurfaceList();
 }
 function renderDashboardWarnings() {
   if(deferViewRender('dashboard')) return;
@@ -2657,32 +2808,41 @@ function extractThicknessData(code, options = {}) {
   const includeSystem = options.includeSystem !== false;
   const cache = typeof getTubeDataCache === 'function' ? getTubeDataCache() : null;
   const cacheKey = JSON.stringify(['thickness', code, includeSystem]);
-  if(cache?.derived.has(cacheKey)) return cache.derived.get(cacheKey).map(point => ({ ...point }));
+  const clonePoint = point => ({ ...point, observations: point.observations.map(item => ({ ...item })) });
+  if(cache?.derived.has(cacheKey)) return cache.derived.get(cacheKey).map(clonePoint);
   const timelineEvents = includeSystem ? (findLifecycleEntry(code)?.timeline || []).map(item => ({ code, type: item.t || '', date: item.date, desc: item.d || '', source: '系统寿命样例' })) : [];
   const localEvents = currentTubeEvents(code).filter(e => sameTubeMeasurement(e.code, code)).map(e => ({ ...e, source: '本地录入' }));
   const data = [];
   [...timelineEvents, ...localEvents]
-    .filter(e => sameTubeMeasurement(e.code, code) && isExactInspectionDate(e.date) && (positiveThickness(e.thickness) !== null || String(e.type).includes('测厚') || String(e.desc).includes('壁厚') || String(e.desc).includes('减薄')))
+    .filter(e => sameTubeMeasurement(e.code, code) && isExactInspectionDate(e.date, e.datePrecision) && (positiveThickness(e.thickness) !== null || String(e.type).includes('测厚') || String(e.desc).includes('壁厚') || String(e.desc).includes('减薄')))
     .forEach(e => {
       const typedThickness = parseFloat(e.thickness);
       const match = String(e.desc).match(/(?:壁厚|减薄至|厚度)\s*[:：]?\s*(\d+\.?\d*)/i);
       const value = Number.isFinite(typedThickness) ? typedThickness : (match ? parseFloat(match[1]) : NaN);
-      if (Number.isFinite(value) && value > 0 && Number.isFinite(new Date(e.date).getTime())) {
-        const d = new Date(e.date);
-        const year = d.getFullYear() + (d.getMonth() / 12);
-        data.push({ year: parseFloat(year.toFixed(2)), val: value, dateStr: e.date, source: e.source });
+      if (Number.isFinite(value) && value > 0) {
+        data.push({ year: inspectionDateYear(e.date), observedAt: Date.parse(e.date + 'T00:00:00.000Z'),
+          val: value, dateStr: e.date, source: e.source, sourceId: e.sourceId || '', ts: e.ts ?? null });
       }
     });
   const byTime = new Map();
-  data.forEach(point => { if(!byTime.has(point.year) || byTime.get(point.year).val > point.val) byTime.set(point.year, point); });
-  const points = [...byTime.values()].sort((a,b) => a.year - b.year);
+  data.forEach(point => {
+    const group = byTime.get(point.dateStr) || [];
+    group.push(point);
+    byTime.set(point.dateStr, group);
+  });
+  // 日精度记录无法确定同日先后：趋势采用同日最小实测值，不删除原始事件。
+  const points = [...byTime.values()].map(observations => {
+    const minimum = observations.reduce((left, right) => right.val < left.val ? right : left);
+    return { ...minimum, observationCount: observations.length, aggregation: 'daily-minimum', observations,
+      source: observations.length > 1 ? `${minimum.source}（同日${observations.length}条取最小值，原始记录保留）` : minimum.source };
+  }).sort((a,b) => a.observedAt - b.observedAt);
   if(cache) cache.derived.set(cacheKey, points);
-  return points.map(point => ({ ...point }));
+  return points.map(clonePoint);
 }
 
 /* 页面首次进入才挂载；数据变化只刷新当前页，其余页面下次进入时刷新。 */
 const viewLifecycle = {
-  dashboard: { init() { animateCounters(); buildBarChart(); }, refresh() { renderDashboardWarnings(); syncDashboardSnapshot(); runLLMVisualAnalysis(); } },
+  dashboard: { init() { animateCounters(); }, refresh() { renderDashboardWarnings(); syncDashboardSnapshot(); runLLMVisualAnalysis(); } },
   generator: { init() { populateCodeGeneratorOptions(); genCode(); } },
   components: { refresh() { renderComponent(document.querySelector('.comp-tab.active')?.dataset.comp || 'ww'); } },
   headers: { init: renderHeaders },
@@ -2695,6 +2855,7 @@ const viewLifecycle = {
 function refreshTubeAnalysisView() {
   updateLifecycleDropdown();
   populateAIThicknessTargets();
+  window.BTTubeViz?.refresh();
   for(const id of ['searchResult', 'lcContent']) {
     const host = document.getElementById(id);
     const code = host?.querySelector('.tube-detail h3')?.textContent.trim().split(/\s/)[0];
@@ -2746,6 +2907,7 @@ function invalidateViews(viewIds) {
 }
 function invalidateTubeViews() {
   invalidateViews(['dashboard', 'tube-analysis', 'maintenance-plan', 'datamgr', 'components']);
+  window.refreshWallMode?.();
 }
 
 function switchView(viewId, { updateHash = true } = {}) {
@@ -2833,7 +2995,6 @@ document.addEventListener('visibilitychange', () => {
 });
 updateClock();
 function animateCounters() { document.querySelectorAll('[data-count]').forEach(el => { const target = parseInt(el.dataset.count); let cur = 0; const step = Math.max(1, Math.floor(target / 40)); const int = setInterval(() => { cur += step; if (cur >= target) { cur = target; clearInterval(int); } el.textContent = cur.toLocaleString(); }, 30); }); }
-function buildBarChart() { const box = document.getElementById('barChart'); if(!box) return; const data = [{l:'水冷壁',sys:'SLB',v:722,c:'var(--ok)'},{l:'低过',sys:'DGRQ',v:1120,c:'var(--accent)'},{l:'大屏',sys:'DPGRQ',v:336,c:'var(--accent)'},{l:'屏过',sys:'PSGRQ',v:273,c:'var(--chart-orange)'},{l:'高过',sys:'GGRQ',v:384,c:'var(--danger)'},{l:'低再',sys:'DZRQ',v:1344,c:'var(--chart-violet)'},{l:'高再',sys:'GZRQ',v:448,c:'var(--chart-pink)'},{l:'省煤器',sys:'SMQ',v:856,c:'var(--ok)'}]; const max = Math.max(...data.map(d => d.v)); box.innerHTML = data.map(d => `<button type="button" class="bar-item" data-sys="${escapeHTML(d.sys)}" onclick="openComponentLifecycle('${escapeHTML(d.sys)}','${escapeHTML(d.l)}')" title="查看${escapeHTML(d.l)}检修记录"><div class="bar" data-val="${d.v}" style="height:${(d.v/max)*85}%; background:linear-gradient(180deg, ${d.c}, var(--chart-bar-base));"></div><div class="bar-label">${escapeHTML(d.l)}</div></button>`).join(''); }
 function copyCode() { if(window._curCode) { navigator.clipboard?.writeText(window._curCode); showToast(`已复制编码：${window._curCode}`, 'ok'); } }
 
 function getTubeProfileData(rawCode) {
@@ -2955,10 +3116,20 @@ function buildTubeProfileHTML(rawCode, options = {}) {
     : '<div class="alert alert-info">暂无寿命事件记录。可在“数据录入”补充测厚、检修或更换信息后形成完整趋势。</div>';
   return `<div class="tube-detail"><h3>${escapeHTML(code)} <span class="badge ${badge}" style="margin-left:10px;">${sourceLabel}</span></h3><div class="info-grid"><div class="info-item"><div class="k">名称/部件</div><div class="v">${escapeHTML(d.name)}</div></div><div class="info-item"><div class="k">规格材质</div><div class="v">${escapeHTML(d.spec)}</div></div><div class="info-item"><div class="k">首次记录/投运</div><div class="v">${escapeHTML(d.install)}</div></div><div class="info-item"><div class="k">状态/风险</div><div class="v" style="color:${statusColor}; font-size:12px;">${escapeHTML(d.risk)}</div></div></div>${loopBindHTML}${theoryHTML}${miniChartSVG}${aiTrendEntry}${actions}${window.BTTemperatureEvidence?.profileHTML(code) || ''}</div><div class="card"><div class="card-title">全寿命事件时间线 (共 ${timeline.length} 条)</div><div class="timeline">${timelineHTML}</div></div>`;
 }
-function openTubeProfile(code) {
+function openTubeProfile(code, { profileOnly = false } = {}) {
   document.querySelector('[data-view="tube-analysis"]').click();
   document.getElementById('lcCustomCode').value = code;
-  document.getElementById('searchResult').innerHTML = buildTubeProfileHTML(code, { context: 'search' });
+  const host = document.getElementById('searchResult');
+  host.innerHTML = buildTubeProfileHTML(code, { context: 'search' });
+  if (profileOnly) {
+    window.__activeTubeAnalysis = null;
+    document.getElementById('ai-custom-target').value = code;
+    document.getElementById('ai-pipe-type').value = selectedTubePipeType(code) || '';
+    document.getElementById('ai-loading').style.display = 'none';
+    document.getElementById('ai-results').style.display = 'none';
+    host.scrollIntoView({ block: 'start' });
+    return;
+  }
   analyzeTubeDetails(code);
 }
 function doSearch() {
@@ -3422,10 +3593,10 @@ function renderMaterialLibrary(key) {
   const allRows = getMaterialLibrary();
   const rows = allRows.filter(item => item.component === componentName || item.sys === c?.sys);
   const stockRows = rows.filter(item => item.stockQty || item.totalLengthM || item.reserveLocation).length;
-  const tableRows = rows.map(item => {
+  const tableRows = rows.map((item, index) => {
     const rule = materialRuleForRow(item);
     return `
-    <tr>
+    <tr data-material-row="${index}">
       <td>${escapeHTML(materialCell(item.categoryNo))}</td>
       <td style="font-family:inherit" title="${escapeHTML(item.sampleName || item.position)}">${escapeHTML(item.sampleName || item.position)}</td>
       <td>${escapeHTML(materialCell(item.diameter))}</td>
@@ -3452,8 +3623,10 @@ function renderMaterialLibrary(key) {
         <div class="info-item"><div class="k">维护方式</div><div class="v">页面编辑 / CSV 导入导出</div></div>
       </div>
     </div>
-    <div class="card">
-      <div class="card-title">样表分类清单</div>
+    <section id="material-stock-chart" class="card op-stock"></section>
+    <details class="card analysis-disclosure" id="material-records">
+      <summary>查询或编辑材料明细</summary>
+      <button type="button" class="btn btn-outline" id="material-clear-selection" hidden>查看全部规格</button>
       <div class="table-wrap material-table-wrap"><table class="material-table">
         <colgroup>
           <col class="mt-no"><col class="mt-name"><col class="mt-od"><col class="mt-wall"><col class="mt-material">
@@ -3461,7 +3634,14 @@ function renderMaterialLibrary(key) {
           <col class="mt-spec"><col class="mt-stock-qty"><col class="mt-stock-length"><col class="mt-remark"><col class="mt-actions">
         </colgroup>
         <thead><tr><th>序号</th><th>名称</th><th>外径(mm)</th><th>取用壁厚(mm)</th><th>材料</th><th>设计压力(MPa)</th><th>设计温度(℃)</th><th>直管理论计算厚度(mm)</th><th>弯管半径(mm)</th><th>弯管外侧理论计算厚度(mm)</th><th>规格型号</th><th>库存根数</th><th>库存总长度(m)</th><th>备注</th><th>操作</th></tr></thead><tbody>${tableRows}</tbody></table></div>
-    </div>`;
+    </details>`;
+  window.BTOperationalCharts?.renderStock(document.getElementById('material-stock-chart'), rows);
+  const clear = document.getElementById('material-clear-selection');
+  if (clear) clear.onclick = () => {
+    document.querySelectorAll('#material-records [data-material-row]').forEach(row => { row.hidden = false; });
+    clear.hidden = true;
+    document.querySelector('#material-records > summary')?.focus();
+  };
 }
 function renderComponent(key) { renderMaterialLibrary(key); }
 function renderHeaders() { document.getElementById('shHeaders').innerHTML = SH_HEADERS.map(h => `<tr><td>${h.n}</td><td>${h.name}</td><td>${h.spec}</td><td>${h.mat}</td></tr>`).join(''); document.getElementById('rhHeaders').innerHTML = RH_HEADERS.map(h => `<tr><td>${h.n}</td><td>${h.name}</td><td>${h.spec}</td><td>${h.mat}</td></tr>`).join(''); document.getElementById('ecoHeaders').innerHTML = ECO_HEADERS.map(h => `<tr><td>${h.n}</td><td>${h.name}</td><td>${h.spec}</td><td>${h.mat}</td></tr>`).join(''); }
@@ -3855,11 +4035,41 @@ function tubeLocationText(code) {
   ].filter(Boolean);
   return parts.join(' · ');
 }
-function collectTubeInspectionRecords(boiler = 'all') {
+function getDashboardInspectionCoverage(unit = dashboardUnit) {
+  const year = Number(document.getElementById('maintenanceCycleStart')?.value) || new Date().getFullYear();
+  return cachedTubeData(`inspection-coverage:${unit}:${year}`, () => {
+    const grouped = new Map();
+    let seen = 0;
+    const rows = buildMaintenanceOverdueRows(year, unit, { localInspectionsOnly: true });
+    for (const row of rows) {
+      if (!grouped.has(row.sys)) grouped.set(row.sys, { sys: row.sys, label: row.label, total: 0, seen: 0, gaps: 0 });
+      const surface = grouped.get(row.sys);
+      surface.total++;
+      if (row.hasRecord) { surface.seen++; seen++; } else surface.gaps++;
+    }
+    return { total: rows.length, seen, gaps: rows.length - seen, bySurface: [...grouped.values()] };
+  });
+}
+function openDashboardMaintenance(sys = 'all', unit = dashboardUnit) {
+  const read = id => document.getElementById(id);
+  read('maintenanceBoiler').value = ['1','2'].includes(unit) ? unit : 'all';
+  const surface = read('maintenanceSurfaceFilter');
+  surface.value = Array.from(surface.options).some(o => o.value === sys) ? sys : 'all';
+  read('maintenanceOverdueThreshold').value = 'never';
+  read('maintenanceLocalChecks').checked = true;
+  read('maintenance-detail').open = true;
+  switchView('maintenance-plan');
+  renderMaintenancePlan();
+  read('maintenance-detail').scrollIntoView({ block: 'start' });
+}
+function maintenanceEvidenceOptions() {
+  return { localInspectionsOnly: Boolean(document.getElementById('maintenanceLocalChecks')?.checked) };
+}
+function collectTubeInspectionRecords(boiler = 'all', { localInspectionsOnly = false } = {}) {
   const records = new Map();
   const add = (code, date, type, desc, source) => {
     const normalized = String(code || '').toUpperCase();
-    if(!normalized || !date) return;
+    if(!normalized || !date || (localInspectionsOnly && yearsSinceDate(date, new Date().getFullYear()) === null)) return;
     const recordBoiler = getCodeBoiler(normalized);
     if(boiler !== 'all' && recordBoiler !== String(boiler)) return;
     const candidate = { code: normalized, date, type: type || '检查', desc: desc || '', source };
@@ -3867,15 +4077,16 @@ function collectTubeInspectionRecords(boiler = 'all') {
     const old = records.get(position);
     if(!old || String(candidate.date).localeCompare(String(old.date)) > 0) records.set(position, candidate);
   };
-  Object.entries(systemLifecycleData()).forEach(([code, item]) => {
+  if(!localInspectionsOnly) Object.entries(systemLifecycleData()).forEach(([code, item]) => {
     (item.timeline || []).forEach(event => {
       if(isMaintenanceInspectionRecord(event)) add(code, event.date, event.t, event.d, '系统寿命样例');
     });
   });
   userDB.events.forEach(event => {
+    if(localInspectionsOnly && (/报废|安装投运|换管|更换|计划/.test(event.type || '') || /^计划项[：:]/.test(String(event.desc || '').trim()))) return;
     if(isMaintenanceInspectionRecord(event)) add(event.code, event.date, event.type, event.desc, '本地检测记录');
   });
-  userDB.replacements.forEach(record => {
+  if(!localInspectionsOnly) userDB.replacements.forEach(record => {
     add(record.oldCode, record.date, '管段更换', record.reason || '更换登记', '更换登记');
     add(record.newCode, record.date, '安装投运', `替换 ${record.oldCode || ''}`, '更换登记');
   });
@@ -3897,11 +4108,11 @@ function maintenanceOverdueAction(row) {
   if(row.yearsSince >= 8) return `下次C修纳入抽查，结合吹灰器、管卡和迎烟面扩大检查；${focus}`;
   return `纳入6年滚动覆盖，补齐最近一次检查结论和影像记录；${focus}`;
 }
-function buildMaintenanceOverdueRows(asOfYear, boiler = 'all') {
+function buildMaintenanceOverdueRows(asOfYear, boiler = 'all', options = {}) {
   const cache = typeof getTubeDataCache === 'function' ? getTubeDataCache() : null;
-  const cacheKey = JSON.stringify(['overdue', asOfYear, boiler, new Date().toDateString()]);
+  const cacheKey = JSON.stringify(['overdue', asOfYear, boiler, Boolean(options.localInspectionsOnly), new Date().toDateString()]);
   if(cache?.derived.has(cacheKey)) return cache.derived.get(cacheKey);
-  const inspectionMap = collectTubeInspectionRecords(boiler);
+  const inspectionMap = collectTubeInspectionRecords(boiler, options);
   const rows = getGeneratedTubeLedgerRows(boiler).map(row => {
     const latest = inspectionMap.get(tubePositionKey(row.code));
     const years = latest ? yearsSinceDate(latest.date, asOfYear) : null;
@@ -3990,8 +4201,10 @@ function renderMaintenancePlan() {
   const surfaceFilter = surfaceSelect?.value || 'all';
   const boilerText = boiler === 'all' ? '1号炉 / 2号炉' : `${boiler}号炉`;
   const surfaceText = surfaceFilter === 'all' ? '全部受热面' : `${surfaceFilter} · ${CODE_SYSTEMS.find(item => item.sys === surfaceFilter)?.label || ''}`;
-  const overdueRows = buildMaintenanceOverdueRows(startYear, boiler);
+  const evidence = maintenanceEvidenceOptions();
+  const overdueRows = buildMaintenanceOverdueRows(startYear, boiler, evidence);
   const overdueStats = getOverdueStats(overdueRows);
+  window.BTWorkloadViz?.renderHeatmap(overdueRows, { boiler, startYear, surface: surfaceFilter, ...evidence });
   const filteredOverdueRows = filterMaintenanceOverdueRows(overdueRows, threshold, surfaceFilter);
   const visibleOverdueRows = surfaceFilter === 'all' ? interleaveMaintenanceRowsBySurface(filteredOverdueRows, 120) : filteredOverdueRows.slice(0, 120);
   const statMap = {
@@ -4062,7 +4275,7 @@ function exportMaintenanceOverdueCSV() {
   const boilerText = boiler === 'all' ? '1号炉-2号炉' : `${boiler}号炉`;
   const surfaceText = surface === 'all' ? '全部受热面' : surface;
   const thresholdText = threshold === 'never' ? '未见检查记录' : `${threshold}年以上`;
-  const rows = filterMaintenanceOverdueRows(buildMaintenanceOverdueRows(startYear, boiler), threshold, surface);
+  const rows = filterMaintenanceOverdueRows(buildMaintenanceOverdueRows(startYear, boiler, maintenanceEvidenceOptions()), threshold, surface);
   const header = ['炉号','管段编码','受热面代码','受热面','位置','规格','材质','上次检查日期','上次检查类型','记录来源','距今年限','分层','优先级','建议动作'];
   const dataRows = rows.map(row => [
     row.boiler || getCodeBoiler(row.code),
@@ -4442,17 +4655,18 @@ function renderLLMReport(text) {
 }
 /* ---------------- 模型输出数值审计（只提示，不改写报告） ---------------- */
 function auditLLMText(reportText, evidenceText) {
+  const unknown = reason => ({ ok: false, status: 'unknown', skipped: true, count: 0, examples: [], reason });
   try {
     const mod = window.BTAssistantAnalysis;
-    if(!mod || typeof mod.auditNumericClaims !== 'function') return null;
+    if(!mod || typeof mod.auditNumericClaims !== 'function') return unknown('audit_unavailable');
     const audit = mod.auditNumericClaims(reportText, evidenceText);
-    return audit && typeof audit === 'object' ? audit : null;
-  } catch(err) { return null; }
+    return audit && typeof audit === 'object' ? audit : unknown('invalid_audit_result');
+  } catch(err) { return unknown('audit_error'); }
 }
 function auditLLMNotice(audit) {
-  if(!audit) return '';
-  if(audit.skipped) return '数值校验：本次问题未附带本地数据，已跳过校验。';
-  if(audit.ok) return '数值校验：通过，报告中的数值均可在本地数据中找到。';
+  if(!audit || audit.status === 'unknown' || audit.skipped && audit.status !== 'not_applicable') return '数值校验未完成：本地证据不足或审计模块不可用，不能认定报告数值有依据。' + (audit?.count ? ` 有 ${audit.count} 处数值未匹配，请人工核对。` : '');
+  if(audit.status === 'not_applicable') return '本次报告没有可检验的数值主张，未进行数值校验。';
+  if(audit.ok) return '数值一致性检查：未发现数值或单位不匹配；这不证明数值所属对象、时间归属或诊断结论正确。';
   return '数值校验：发现 ' + audit.count + ' 处数值在本地证据中找不到（' + audit.examples.join('、') + '），引用前请核对。';
 }
 function prependLLMNotice(text, tone) {
@@ -4611,6 +4825,7 @@ function runLLMVisualAnalysis(forceLoad = false) {
   }
   const query = document.getElementById('llm-viz-type')?.value || '壁厚趋势';
   const spec = module.parseAnalysis(query, {});
+  if(spec && dashboardUnit !== 'all') spec.filters = { ...spec.filters, unit: dashboardUnit };
   const snapshot = typeof collectAssistantSnapshot === 'function' ? collectAssistantSnapshot() : { events: userDB.events || [], replacements: userDB.replacements || [] };
   const result = spec ? module.runAnalysis(spec, snapshot) : null;
   if(!result || !result.ok) {
@@ -4627,7 +4842,7 @@ function runLLMVisualAnalysis(forceLoad = false) {
     `<div class="llm-viz-metric"><span class="k">${escapeHTML(m.label)}</span><span class="v">${escapeHTML(String(m.value))}</span></div>`).join('');
   const insightsHtml = (result.insights || []).map(i => `<li>${escapeHTML(i)}</li>`).join('');
   view.innerHTML = `
-    <div class="llm-viz-title">${escapeHTML(result.title || query)} · 样本 ${result.sampleSize ?? 0} 条</div>
+    <div class="llm-viz-title">${escapeHTML(getDashboardUnitLabel())} · ${escapeHTML(result.title || query)} · 样本 ${result.sampleSize ?? 0} 条</div>
     ${metricsHtml ? `<div class="llm-viz-metrics">${metricsHtml}</div>` : ''}
     ${chartSvg ? `<figure class="llm-viz-chart">${chartSvg}${chartDataHtml}</figure>` : ''}
     ${insightsHtml ? `<ul class="llm-viz-insights">${insightsHtml}</ul>` : ''}`;
@@ -4772,8 +4987,10 @@ async function runLLMAnalysis() {
       prependLLMNotice(auditLLMNotice(audit), 'warn');
       setLLMStatus('深度分析完成，但发现 ' + audit.count + ' 处数值无本地依据，请核对。', 'warn');
     } else {
-      if(audit && !audit.skipped) prependLLMNotice(auditLLMNotice(audit), 'ok');
-      setLLMStatus('深度分析完成。' + (audit && !audit.skipped ? '数值校验通过。' : ''), 'ok');
+      const notice = auditLLMNotice(audit);
+      const notApplicable = audit?.status === 'not_applicable';
+      if(notice && !notApplicable) prependLLMNotice(notice, audit?.ok ? 'ok' : 'warn');
+      setLLMStatus('深度分析完成。' + notice, audit?.ok ? 'ok' : notApplicable ? 'info' : 'warn');
     }
   } catch (err) {
     renderLLMResult(formatLLMError(err, '调用'));
@@ -4827,7 +5044,7 @@ function robustTheilSenModel(points) {
   for(let i = 0; i < points.length; i++) {
     for(let j = i + 1; j < points.length; j++) {
       const dx = points[j].year - points[i].year;
-      if(Math.abs(dx) > 0.01) slopes.push((points[j].val - points[i].val) / dx);
+      if(Math.abs(dx) > 0) slopes.push((points[j].val - points[i].val) / dx);
     }
   }
   const slope = median(slopes);
@@ -4884,7 +5101,7 @@ function resolveMaterialTheoryThickness(code, pipeType) {
   return info;
 }
 function resolveTubeTheoryThreshold(code, pipeType) { return resolveMaterialTheoryThickness(code, pipeType); }
-function selectedTubePipeType(code) { return window.__tubePipeTypes?.[code] ?? (parseTubeCode(code)?.partKind === 'W' ? 'bend' : undefined); }
+function selectedTubePipeType(code) { return window.__tubePipeTypes?.[normalizedTubeCode(code)] ?? window.__tubePipeTypes?.[code] ?? (parseTubeCode(code)?.partKind === 'W' ? 'bend' : undefined); }
 function formatTheoryDetails(info) {
   const mm = value => value === null || value === undefined ? '未提供' : `${value.toFixed(2)}mm`;
   return `名义壁厚 ${mm(info.nominalWall)} · 直管理论厚度 ${mm(info.straight)} · 弯管外侧理论厚度 ${mm(info.bend)} · 最终采用 ${info.pipeType === 'straight' ? '直管' : info.pipeType === 'bend' ? '弯管外侧' : '管型未指定'} ${mm(info.threshold)}。${info.reason || info.source}`;
@@ -4915,22 +5132,54 @@ function assessPredictionQuality(history, outliers = 0) {
   const score = Math.max(0, Math.min(100, Math.round(35 + Math.min(history.length, 8) * 6 + Math.min(span, 6) * 5 - outliers * 8)));
   return { points: history.length, span, score, reliable: history.length >= 3 && span >= 1 && score >= 55 };
 }
+/* 文本只提供筛查事实：否定、疑似和检查项目名不当成已确认缺陷。
+   不完整或无法确定作用域的自然语言保留为待核实，原始记录始终保留。 */
+function classifyInspectionFindings(event) {
+  const detail = [event.desc, event.inspectionResult ? `检测结果：${event.inspectionResult}` : '', event.result ? `结果：${event.result}` : ''].filter(Boolean).join('；') || String(event.type || '');
+  const sourceKey = event.sourceId ? `source:${event.sourceId}` : JSON.stringify([normalizedTubeCode(event.code), event.date || '', detail]);
+  const findings = [];
+  const markers = /(?:不能|无法|不)(?:排除|确定)(?:发现|存在|有)?|(?:疑似|可能|可疑)(?:发现|存在|有)?|(?:是否|有无)(?:存在)?|未(?:能)?(?:证实|确认)(?:存在)?|尚未确认(?:存在)?|待(?:确认|复核|复检|核实)|建议(?:检查|复查|复检)|未(?:发现|见|检出|查见|观察到|检测到|出现|发生)|没有(?:发现|检出|出现)?|不存在|无(?!损|法)(?:明显|显著|可见)?(?:的)?|(?:检查|结果|确认|证实|显示|表现)为|(?:检测结果|结果性质|结果|结论)[:：]\s*|发现|检出|查见|存在|观察到|可见|出现|确认|证实|伴有|发生|有(?:明显|局部|显著)?/g;
+  detail.replace(/但是|然而|不过|但|而/g, '；').split(/[，,。；;\n！!]/).forEach(rawClause => {
+    const clause = rawClause.trim();
+    if(!clause) return;
+    const terms = /晶界裂纹|氧化皮|裂纹|球化|蠕变|脱碳|过热|腐蚀|异常|劣化|超标|疏松|不合格|泄漏|鼓包|爆管|报废|更换|异物|减薄/g;
+    let match;
+    while((match = terms.exec(clause))) {
+      const keyword = match[0];
+      const before = clause.slice(0, match.index);
+      const after = clause.slice(match.index + keyword.length);
+      let assertion = 'uncertain';
+      let marker;
+      markers.lastIndex = 0;
+      while((marker = markers.exec(before))) {
+        assertion = /^(?:不能|无法|不排除|不确定|疑似|可能|可疑|是否|有无|未证实|未确认|未能|尚未|待|建议)/.test(marker[0])
+          ? 'uncertain' : /^(?:未|没有|不存在|无)/.test(marker[0]) ? 'negated' : 'confirmed';
+      }
+      if(/^(?:\s|[:：]|程度|现象|征象)*(?:未见|未发现|未检出|不存在|无(?!法)|阴性)/.test(after)) assertion = 'negated';
+      else if(/^(?:\s|[:：]|[（(])*(?:疑似|可能|可疑|有无|尚待|待|未证实|未确认|不能|无法|不排除)/.test(after)) assertion = 'uncertain';
+      else if(!before.trim() && /^(?:\s|[:：])*(?:存在|明显|可见|阳性|已确认|已证实|严重|轻微|[1-4ⅠⅡⅢⅣ]级)/.test(after)) assertion = 'confirmed';
+      else if(keyword === '不合格' && !before.match(/未|没有|不存在|无(?!损)|疑似|可能|可疑|是否|有无|待|不排除/)) assertion = 'confirmed';
+      if(/[？?]|[吗么]\s*$/.test(clause) || /(?:疑似|可能|可疑|不能排除|无法排除|不排除|未证实|未确认|尚待|建议|待复|待核实)/.test(clause)) assertion = 'uncertain';
+      findings.push({ keyword, assertion, clause, sourceKey, sourceId: event.sourceId || '', date: event.date || '' });
+    }
+  });
+  return findings;
+}
 function collectAICompositeSignals(code, history = []) {
   const events = currentTubeEvents(code)
     .sort((a, b) => String(a.date).localeCompare(String(b.date)));
   const hardnessHistory = events
-    .filter(event => sameTubeMeasurement(event.code, code) && isExactInspectionDate(event.date))
-    .map(event => ({ date: event.date, value: parseFloat(event.hardness), source: event.type || '记录', desc: event.desc || '' }))
+    .filter(event => sameTubeMeasurement(event.code, code) && isExactInspectionDate(event.date, event.datePrecision))
+    .map(event => ({ date: event.date, year: inspectionDateYear(event.date), value: parseFloat(event.hardness), source: event.type || '记录', desc: event.desc || '' }))
     .filter(point => point.value > 0 && Number.isFinite(point.value) && Number.isFinite(new Date(point.date).getTime()));
   const metallographyPattern = /金相|组织|晶粒|碳化物|球化|晶界|蠕变|脱碳|裂纹|氧化|过热|珠光体|贝氏体|马氏体/i;
-  const adversePattern = /裂纹|晶界|球化|蠕变|脱碳|过热|氧化皮|腐蚀|异常|劣化|超标|疏松/i;
   const inspectionPattern = /无损|UT|PT|MT|RT|超声|射线|磁粉|渗透|割管|取样|复检|检修|更换|硬度|测厚|换管/i;
   const metallography = events.filter(event => metallographyPattern.test(`${event.type || ''} ${event.desc || ''}`));
   const inspectionEvents = events.filter(event => inspectionPattern.test(`${event.type || ''} ${event.desc || ''}`));
   const latestHardness = hardnessHistory[hardnessHistory.length - 1] || null;
   const firstHardness = hardnessHistory[0] || null;
   const hardnessDelta = latestHardness && firstHardness ? latestHardness.value - firstHardness.value : 0;
-  const hardnessPoints = hardnessHistory.map(point => ({ ...point, year: new Date(point.date).getFullYear() + new Date(point.date).getMonth() / 12 }));
+  const hardnessPoints = hardnessHistory.map(point => ({ ...point }));
   const hardnessModel = robustLinearTrend(hardnessPoints);
   const hardnessRate = hardnessModel.slope;
   const hardnessQuality = assessPredictionQuality(hardnessPoints);
@@ -4956,10 +5205,28 @@ function collectAICompositeSignals(code, history = []) {
     return ['金相','组织','晶粒','碳化物','球化','晶界','蠕变','脱碳','裂纹','氧化','过热','腐蚀']
       .filter(keyword => text.includes(keyword));
   }))];
-  const thicknessRisk = history.length >= 2 ? 1 : 0;
   const hardnessRisk = Math.abs(hardnessDelta) >= 15 ? 1 : 0;
-  const metallographyRisk = metallography.some(event => adversePattern.test(`${event.type || ''} ${event.desc || ''}`)) ? 2 : (metallography.length ? 1 : 0);
-  const inspectionRisk = inspectionEvents.some(event => adversePattern.test(`${event.type || ''} ${event.desc || ''}`)) ? 1 : 0;
+  const findingMap = new Map();
+  events.forEach(event => classifyInspectionFindings(event).forEach(finding => {
+    const key = JSON.stringify([finding.sourceKey, finding.keyword, finding.assertion, finding.clause]);
+    if(!findingMap.has(key)) findingMap.set(key, finding);
+  }));
+  const riskFindings = [...findingMap.values()];
+  const assertionsByFact = new Map();
+  riskFindings.forEach(finding => {
+    const key = JSON.stringify([finding.sourceKey, finding.keyword]);
+    const assertions = assertionsByFact.get(key) || new Set();
+    assertions.add(finding.assertion);
+    assertionsByFact.set(key, assertions);
+  });
+  riskFindings.forEach(finding => {
+    const assertions = assertionsByFact.get(JSON.stringify([finding.sourceKey, finding.keyword]));
+    if(assertions.has('confirmed') && assertions.has('negated')) { finding.assertion = 'uncertain'; finding.conflict = true; }
+  });
+  const confirmedFindings = riskFindings.filter(finding => finding.assertion === 'confirmed');
+  const pendingFindings = riskFindings.filter(finding => finding.assertion === 'uncertain');
+  // 沿用既有信号档位；取最高档，不按测厚数量或同一来源所属分类重复累加。
+  const textRisk = confirmedFindings.reduce((weight, finding) => Math.max(weight, metallographyPattern.test(finding.keyword) ? 2 : 1), 0);
   return {
     events,
     hardnessHistory,
@@ -4971,19 +5238,23 @@ function collectAICompositeSignals(code, history = []) {
     metallography,
     metallographyKeywords,
     inspectionEvents,
-    riskAdditions: thicknessRisk + hardnessRisk + metallographyRisk + inspectionRisk,
+    riskFindings,
+    pendingFindings,
+    riskAdditions: Math.max(hardnessRisk, textRisk),
     evidenceSummary: [
       `测厚数据：${history.length} 条`,
       `硬度历史：${hardnessHistory.length ? hardnessTrend : '暂无硬度数据'}`,
       `金相组织：${metallography.length ? metallography.map(e => `${e.date} ${e.type} ${e.desc}`).join('；') : '暂无金相组织记录'}`,
-      `无损/检修：${inspectionEvents.length ? inspectionEvents.map(e => `${e.date} ${e.type} ${e.desc}`).join('；') : '暂无无损或检修结论'}`
+      `无损/检修：${inspectionEvents.length ? inspectionEvents.map(e => `${e.date} ${e.type} ${e.desc}`).join('；') : '暂无无损或检修结论'}`,
+      `事实核对：明确阳性 ${confirmedFindings.length} 项，待核实 ${pendingFindings.length} 项；否定和疑似描述不按已确认缺陷计分`
     ]
   };
 }
 function buildCompositeAIReport(trendData, composite) {
   const rank = { '正常': 1, '关注': 2, '预警': 3, '高危': 4, '立即更换预警': 4, '接近理论厚度·提前更换预警': 4 };
   const score = Math.min(4, (rank[trendData.status] || 2) + composite.riskAdditions);
-  const compositeRisk = score >= 4 ? '高危' : score >= 3 ? '预警' : score >= 2 ? '关注' : '正常';
+  const screeningRisk = score >= 4 ? '高危' : score >= 3 ? '预警' : score >= 2 ? '关注' : '正常';
+  const compositeRisk = composite.pendingFindings?.length && screeningRisk === '正常' ? '待核实' : screeningRisk;
   const hardnessText = composite.hardnessHistory.length
     ? composite.hardnessHistory.map(p => `${p.date}：${p.value}HB（${p.source}）`).join('\n')
     : '暂无硬度历史';
@@ -4994,8 +5265,11 @@ function buildCompositeAIReport(trendData, composite) {
     ? composite.inspectionEvents.map(e => `${e.date}：${e.type}，${e.desc}`).join('\n')
     : '暂无无损/割管/检修结论';
   const evidenceText = composite.evidenceSummary.map(item => `- ${item}`).join('\n');
-  const report = `【AI综合分析判断】\n综合风险：${compositeRisk}\n综合证据：\n${evidenceText}\n\n硬度历史：\n${hardnessText}\n硬度预测：${composite.hardnessForecast ? `${composite.hardnessForecast.direction}，1年 ${composite.hardnessForecast.oneYear}HB，3年 ${composite.hardnessForecast.threeYear}HB，置信度 ${composite.hardnessForecast.confidence}%` : `数据不足，${composite.hardnessTrend}`}\n\n金相组织/材料劣化证据：\n${metallographyText}\n\n无损检测与检修结论：\n${inspectionText}\n\n综合判断逻辑：减薄趋势给出寿命下限，当前厚度与理论阈值决定承压裕量；硬度变化用于识别材料软化、硬化或热影响异常；金相组织、裂纹、蠕变、脱碳、球化等记录用于校正单纯测厚无法覆盖的材料劣化风险。大模型深度分析会基于以上证据给出机理、复检范围和检修优先级，不会编造未录入的现场数据。`;
-  return { compositeRisk, score, hardnessText, metallographyText, inspectionText, evidenceText, report };
+  const factsText = (composite.riskFindings || []).map(finding => `${finding.date} [${finding.assertion === 'confirmed' ? '明确阳性' : finding.assertion === 'negated' ? '否定' : '待核实'}] ${finding.clause}${finding.sourceId ? `（来源 ${finding.sourceId}）` : ''}`).join('\n') || '暂无可明确判定的文本缺陷事实。';
+  const report = `【AI综合分析判断】\n综合风险：${compositeRisk}\n综合证据：\n${evidenceText}\n\n事实极性与来源：\n${factsText}\n\n硬度历史：\n${hardnessText}\n硬度预测：${composite.hardnessForecast ? `${composite.hardnessForecast.direction}，1年 ${composite.hardnessForecast.oneYear}HB，3年 ${composite.hardnessForecast.threeYear}HB，置信度 ${composite.hardnessForecast.confidence}%` : `数据不足，${composite.hardnessTrend}`}\n\n金相组织/材料劣化证据：\n${metallographyText}\n\n无损检测与检修结论：\n${inspectionText}\n\n综合判断逻辑：本结果为筛查分级，不是工程寿命评定。风险附加取已核实信号最高档，不按测厚记录数量或同一来源的分类重复累加；否定、疑似及未确认描述不作为已确认缺陷，待核实不等于正常，须结合原始报告复核。当前厚度与理论阈值、硬度实测变化和明确阳性事实分别保留，文本分类不改写壁厚减薄速率、剩余寿命或更换判定。`;
+  return { compositeRisk, score, hardnessText,
+    metallographyText: `${metallographyText}\n\n已核对的事实极性（不得将否定、疑似或待核实项改写为已确认缺陷）：\n${factsText}`,
+    inspectionText, evidenceText, factsText, report };
 }
 function assessReplacementWarning(current, thresholdInfo) {
   const threshold = Number(thresholdInfo?.threshold);
@@ -5152,7 +5426,8 @@ ${composite.report}` };
   const recentPoints = sorted.slice(-Math.min(4, sorted.length));
   const recentModel = robustTheilSenModel(recentPoints);
   const recentRate = Math.max(0, -recentModel.slope);
-  const averageRate = Math.max(0, (first.val - last.val) / Math.max(0.25, last.year - first.year));
+  const elapsedYears = last.year - first.year;
+  const averageRate = elapsedYears > 0 ? Math.max(0, (first.val - last.val) / elapsedYears) : 0;
   const conservativeRate = Math.max(robustRate * 0.5 + recentRate * 0.3 + averageRate * 0.2, 0);
   const p50Rate = Math.max(robustRate, 0);
   const acceleratedRate = Math.max(conservativeRate * 1.35, p50Rate * 1.2, 0.001);
@@ -5211,12 +5486,15 @@ async function runDeepAIAnalysisFromTrend(data) {
     const notice = auditLLMNotice(audit);
     if(aiLLMBox) aiLLMBox.textContent = (notice ? notice + '\n\n' : '') + text;
     renderLLMResult(text);
-    if(notice) prependLLMNotice(notice, audit && !audit.ok && !audit.skipped ? 'warn' : 'ok');
+    if(notice && audit?.status !== 'not_applicable') prependLLMNotice(notice, audit?.ok ? 'ok' : 'warn');
     if(audit && !audit.ok && !audit.skipped) {
       setLLMStatus('AI模块分析完成，但发现 ' + audit.count + ' 处数值无本地依据，请核对。', 'warn');
       setAIVisibilityStatus('本地预测已完成；大模型报告中存在无本地依据的数值，请核对后再引用。', 'warn');
+    } else if(!audit?.ok && audit?.status !== 'not_applicable') {
+      setLLMStatus('AI模块分析已返回，但数值校验未完成，请核对本地证据。', 'warn');
+      setAIVisibilityStatus('本地预测已完成；远程报告数值校验未完成，引用前请人工核对。', 'warn');
     } else {
-      setLLMStatus('AI模块大模型综合分析完成。', 'ok');
+      setLLMStatus('AI模块大模型综合分析完成。' + (audit?.status === 'not_applicable' ? notice : ''), audit?.ok ? 'ok' : 'info');
       setAIVisibilityStatus('本地预测与大模型综合分析均已完成。', 'info');
     }
   } catch (err) {
@@ -5248,10 +5526,12 @@ function analyzeTubeDetails(code) {
 function changeAnalysisPipeType(value) {
   const code = document.getElementById('ai-custom-target').value.trim().toUpperCase() || document.getElementById('ai-target').value;
   if(!code) return;
-  window.__tubePipeTypes = { ...window.__tubePipeTypes, [code]: value };
+  const canonical = normalizedTubeCode(code);
+  window.__tubePipeTypes = { ...window.__tubePipeTypes, [code]: value, [canonical]: value };
   for(const id of ['searchResult', 'lcContent']) {
     const box = document.getElementById(id);
-    if(box?.querySelector('.tube-detail h3')?.textContent.includes(code)) box.innerHTML = buildTubeProfileHTML(code, { context: id === 'lcContent' ? 'lifecycle' : 'search', pipeType: value });
+    const displayedCode = box?.querySelector('.tube-detail h3')?.textContent.trim().split(/\s+/)[0];
+    if(displayedCode && normalizedTubeCode(displayedCode) === canonical) box.innerHTML = buildTubeProfileHTML(code, { context: id === 'lcContent' ? 'lifecycle' : 'search', pipeType: value });
   }
   renderDashboardWarnings();
   return runAIAnalysis(code, value);
@@ -5286,7 +5566,7 @@ function renderHardnessChart(data) {
   const svg = document.getElementById('hardnessChart');
   const signal = data.compositeSignals;
   if(!svg || !signal) return;
-  const points = signal.hardnessHistory.map(p => ({ ...p, year: new Date(p.date).getFullYear() + new Date(p.date).getMonth() / 12 })).filter(p => Number.isFinite(p.value));
+  const points = signal.hardnessHistory.map(p => ({ ...p, year: p.year ?? inspectionDateYear(p.date) })).filter(p => Number.isFinite(p.value) && Number.isFinite(p.year));
   const label = document.getElementById('hardnessTrendLabel');
   const one = document.getElementById('hardnessOneYear');
   const three = document.getElementById('hardnessThreeYear');
@@ -5882,11 +6162,21 @@ function renderSMQLoopBaseline() {
 let designDrawings = [];
 let legacyLocalDrawings = null;
 let legacyContentLoaded = false;
+let drawingMetaCacheUsable = false;
 try {
   const storedMeta = JSON.parse(localStorage.getItem(DESIGN_DRAWINGS_META_KEY) || 'null');
-  if (Array.isArray(storedMeta)) designDrawings = storedMeta.map(normalizeDrawingMeta).filter(Boolean);
+  if (Array.isArray(storedMeta)) {
+    const normalized = storedMeta.map(normalizeDrawingMeta);
+    drawingMetaCacheUsable = normalized.every(Boolean);
+    designDrawings = normalized.filter(Boolean);
+  }
 } catch (err) { designDrawings = []; }
-if (!designDrawings.length) {
+if (!drawingMetaCacheUsable) {
+  // 缓存恢复/过滤产生的空列表不是删除操作；原始缓存保留，旧基线必须失效。
+  cloudBaselines.delete(DESIGN_DRAWINGS_META_KEY);
+  try { localStorage.removeItem('boiler_cloud_baseline:' + DESIGN_DRAWINGS_META_KEY); } catch (err) {}
+}
+if (!drawingMetaCacheUsable && !designDrawings.length) {
   /* 仅元数据缺失时才在启动阶段解析旧数组：旧数组可能是数 MB base64，
      每次启动都解析会阻塞主线程。其余情况由 legacyDrawingData() 在内容确实缺失时惰性解析。 */
   try {
@@ -5977,14 +6267,88 @@ async function readAnyLocalDrawingContent(id) {
   if (legacy && DRAWING_DATA_RE.test(legacy)) return legacy;
   return null;
 }
-/* 云端内容键缺失/损坏时用本机内容补传；每张图纸每会话只核对一次 */
+/* 后台补传需要确认当前会话可写（避免只读账号/未登录发起无效 PUT）；测试未注入会话时由显式调用方控制。 */
+function canRepairCloudDrawings() {
+  if (!cloudStorageEnabled() || !canManageTubeData()) return false;
+  if (!currentAuthSession || !currentAuthSession.username) return false;
+  return ['user', 'editor', 'admin'].includes(String(currentAuthSession.role || 'user'));
+}
+/* 条件补传单个资产键：仅在探明缺失（404）时用 baseUpdatedAt:null 写入，绝不覆写已存在内容。
+   409 说明并发方刚写入，直接视为已存在；状态未知（401/5xx/断网）绝不写入。 */
+async function ensureCloudDrawingAsset(key, value) {
+  const probe = await cloudStorageProbe(key);
+  if (probe.found === true) return { ok: true, existed: true, status: probe.status };
+  if (probe.found !== false) return { ok: false, probeFailed: true, status: probe.status };
+  const stored = await cloudStorageWrite(key, value, { baseUpdatedAt: null });
+  if (stored && stored.ok) return { ok: true, uploaded: true, status: stored.status };
+  if (stored && stored.conflict) return { ok: true, existed: true, conflict: true, status: 409 };
+  return { ok: false, result: stored, status: stored ? stored.status : null };
+}
+/* 云端内容键缺失时用本机内容条件补传；每张图纸仅在确认存在或补传成功后才记为已核对。 */
 async function verifyCloudDrawingContent(id, data) {
-  const exists = await cloudStorageProbe(drawingContentKey(id));
-  if (exists === true) return true;
-  if (exists === null) return false;
-  const stored = await cloudStorageWrite(drawingContentKey(id), data);
-  if (stored && stored.ok) console.info('[图纸] 已补传云端内容：' + id);
-  return Boolean(stored && stored.ok);
+  const outcome = await ensureCloudDrawingAsset(drawingContentKey(id), data);
+  if (outcome.ok) {
+    drawingCloudVerified.add(id);
+    if (outcome.uploaded) console.info('[图纸] 已补传云端内容：' + id);
+    return true;
+  }
+  return false;
+}
+/* 启动后后台静默补传：只扫描当前列表里本机已有原图缓存的图纸，云端 404 才条件补传原图与缩略图，
+   不下载云端原图，不复活已被删除的条目。 */
+let drawingRepairInProgress = false;
+async function repairLocalDrawingAssets() {
+  if (drawingRepairInProgress || drawingSyncInProgress) return { uploaded: 0, thumbs: 0, failed: 0 };
+  if (!canRepairCloudDrawings()) return { uploaded: 0, thumbs: 0, failed: 0 };
+  const list = Array.isArray(designDrawings) ? designDrawings.slice() : [];
+  if (!list.length) return { uploaded: 0, thumbs: 0, failed: 0 };
+  drawingRepairInProgress = true;
+  let uploaded = 0;
+  let thumbs = 0;
+  let failed = 0;
+  try {
+    for (const item of list) {
+      const id = item && item.id;
+      if (!id) continue;
+      if (!designDrawings.some(d => d && d.id === id)) continue;
+      const localContent = await readAnyLocalDrawingContent(id);
+      if (!localContent) continue;
+      if (!drawingCloudVerified.has(id)) {
+        const res = await ensureCloudDrawingAsset(drawingContentKey(id), localContent);
+        if (res.ok) {
+          drawingCloudVerified.add(id);
+          if (res.uploaded) uploaded += 1;
+        } else {
+          failed += 1;
+          if (res.status === 401 || res.status === 403) break;
+          continue;
+        }
+      }
+      if (item.fileType !== 'pdf' && !drawingThumbMissing.has(id)) {
+        const thumbProbe = await cloudStorageProbe(drawingThumbKey(id));
+        if (thumbProbe.found === false) {
+          const cachedThumb = await readCachedDrawingThumbnail(id);
+          const thumb = cachedThumb && DRAWING_THUMB_DATA_RE.test(cachedThumb)
+            ? cachedThumb
+            : await buildDrawingThumbnail(localContent);
+          if (thumb) {
+            const thumbRes = await cloudStorageWrite(drawingThumbKey(id), thumb, { baseUpdatedAt: null });
+            if (thumbRes && (thumbRes.ok || thumbRes.conflict)) {
+              rememberDrawingThumb(id, thumb);
+              writeCachedDrawingThumbnail(id, thumb).catch(() => null);
+              if (thumbRes.ok) thumbs += 1;
+            }
+          }
+        }
+      }
+    }
+    if (uploaded) {
+      showToast('已后台补传 ' + uploaded + ' 张图纸原图到云端，其他电脑现可正常查看。', 'ok', 8000);
+    }
+  } finally {
+    drawingRepairInProgress = false;
+  }
+  return { uploaded, thumbs, failed };
 }
 function dataUrlToObjectUrl(data, isPdf) {
   const match = String(data || '').match(/^data:([^;,]+);base64,([\s\S]+)$/);
@@ -6054,9 +6418,9 @@ function dropLocalLegacyDrawing(id) {
   } catch (err) { /* 清理失败不影响查看，下次启动继续重试 */ }
 }
 async function reuploadLegacyDrawingContent(id, data) {
-  const stored = await cloudStorageWrite(drawingContentKey(id), data);
-  if (stored && stored.ok) dropLocalLegacyDrawing(id);
-  return Boolean(stored && stored.ok);
+  const outcome = await ensureCloudDrawingAsset(drawingContentKey(id), data);
+  if (outcome.ok) dropLocalLegacyDrawing(id);
+  return outcome.ok;
 }
 async function ensureDrawingContent(id, options = {}) {
   if (drawingContentCache.has(id)) return drawingContentCache.get(id);
@@ -6108,9 +6472,8 @@ async function loadDrawingContent(id, options = {}) {
   drawingContentCache.set(id, entry);
   drawingContentError = '';
   if (!fromLocalCache) writeCachedDrawingContent(id, data).catch(() => null);
-  /* 本机缓存命中也顺手核对一次云端：内容键缺失时补传，保证其他电脑能看到 */
+  /* 本机缓存命中也顺手核对一次云端：内容键缺失时补传，保证其他电脑能看到；失败不锁死，留给下次重试 */
   if (fromLocalCache && cloudStorageEnabled() && !drawingSyncInProgress && !drawingCloudVerified.has(id)) {
-    drawingCloudVerified.add(id);
     verifyCloudDrawingContent(id, data).catch(() => null);
   }
   if (fromLegacy) {
@@ -6198,7 +6561,7 @@ async function loadDrawingThumbnail(id) {
         drawingThumbMissing.delete(id);
         rememberDrawingThumb(id, thumb);
         writeCachedDrawingThumbnail(id, thumb).catch(() => null);
-        cloudStorageWrite(drawingThumbKey(id), thumb).catch(() => null);
+        cloudStorageWrite(drawingThumbKey(id), thumb, { baseUpdatedAt: null }).catch(() => null);
         return drawingThumbCache.get(id) || null;
       }
     } catch (err) { /* 生成失败就保持占位 */ }
@@ -6213,8 +6576,8 @@ async function storeDrawingThumbnail(id, data) {
   rememberDrawingThumb(id, thumb);
   writeCachedDrawingThumbnail(id, thumb).catch(() => null);
   if (!cloudStorageEnabled()) return false;
-  const stored = await cloudStorageWrite(drawingThumbKey(id), thumb);
-  return Boolean(stored && stored.ok);
+  const stored = await cloudStorageWrite(drawingThumbKey(id), thumb, { baseUpdatedAt: null });
+  return Boolean(stored && (stored.ok || stored.conflict));
 }
 function releaseDrawingThumbnail(id) {
   drawingThumbCache.delete(id);
@@ -6348,8 +6711,11 @@ async function handleDrawingUpload(event) {
       const fileType = /^data:application\/pdf;/i.test(data) ? 'pdf' : 'image';
       const id = newDrawingId();
       if (cloudStorageEnabled()) {
-        const stored = await cloudStorageWrite(drawingContentKey(id), data);
-        if (!stored.ok) { failures.push('「' + file.name + '」内容保存失败'); continue; }
+        const stored = await cloudStorageWrite(drawingContentKey(id), data, { baseUpdatedAt: null });
+        if (!stored.ok) { failures.push('「' + file.name + '」内容保存失败（' + describeCloudFailure(stored) + '）'); continue; }
+        /* 本地 IndexedDB 也写一份，刷新或离线查看更快 */
+        writeCachedDrawingContent(id, data).catch(() => null);
+        drawingCloudVerified.add(id);
         /* 缩略图失败不阻塞上传：列表会退回占位，查看器载入原图时再补一次 */
         try { await storeDrawingThumbnail(id, data); } catch (err) { /* 忽略 */ }
       }
@@ -6364,7 +6730,7 @@ async function handleDrawingUpload(event) {
       if (!persisted.ok) {
         designDrawings = designDrawings.filter(d => d.id !== id);
         await persistDrawingMeta({ defer: true });
-        failures.push('「' + file.name + '」云端保存未确认');
+        failures.push('「' + file.name + '」云端保存未确认（' + describeCloudFailure(persisted.result) + '）');
         continue;
       }
       saved += 1;
@@ -6458,23 +6824,23 @@ function prefetchDrawingThumbnails(list) {
   const workers = Math.min(3, queue.length);
   for (let i = 0; i < workers; i += 1) worker();
 }
-/* 手动同步：把本机图纸列表写回云端，并补齐云端缺失的内容键。
-   其他电脑看不到图纸，通常就是这两者之一没有真正落到云端。 */
+/* 手动同步：把本机图纸列表写回云端，并补齐云端缺失的内容键与缩略图键。
+   明确区分「本机缺少原图」与「云端探测/写入失败（含 HTTP 状态码）」，避免掩盖真实错误。 */
 async function syncDrawingsToCloud() {
   const button = document.getElementById('drawingSyncBtn');
   const statusEl = document.getElementById('drawingSyncStatus');
   const setStatus = text => { if (statusEl) statusEl.textContent = text; };
   if (!cloudStorageEnabled()) { showToast('当前是本地预览，无法同步云端。', 'warn'); return; }
   if (!canManageTubeData()) { showToast('当前权限为只读，不能同步图纸。', 'warn'); return; }
-  const ids = designDrawings.map(d => d && d.id).filter(Boolean);
-  if (!ids.length) { showToast('本机没有图纸可同步。', 'info'); return; }
+  const list = designDrawings.filter(d => d && d.id);
+  if (!list.length) { showToast('本机没有图纸可同步。', 'info'); return; }
   if (button) button.disabled = true;
   drawingSyncInProgress = true;
   setStatus('正在同步图纸列表…');
   let persisted = null;
   try { persisted = await persistDrawingMeta(); } catch (err) { persisted = { ok: false }; }
   if (!persisted || !persisted.ok) {
-    const detail = (persisted && persisted.result && persisted.result.status) || '网络错误';
+    const detail = describeCloudFailure(persisted && persisted.result);
     setStatus('图纸列表同步失败（' + detail + '），请确认已登录且网络正常后重试。');
     showToast('图纸列表同步失败（' + detail + '）。', 'error', 9000);
     drawingSyncInProgress = false;
@@ -6485,34 +6851,57 @@ async function syncDrawingsToCloud() {
   let uploaded = 0;
   let existed = 0;
   let thumbs = 0;
-  const missing = [];
-  for (const id of ids) {
+  const localMissing = [];
+  const cloudErrors = [];
+  for (const item of list) {
+    const id = item.id;
     /* 只探存在性，不下整份原图：否则同步一次就是几十 MB 流量 */
-    const exists = await cloudStorageProbe(drawingContentKey(id));
+    const probe = await cloudStorageProbe(drawingContentKey(id));
     let localContent = null;
-    if (exists === true) {
+    if (probe.found === true) {
       existed += 1;
-    } else {
+      drawingCloudVerified.add(id);
+    } else if (probe.found === false) {
       localContent = await readAnyLocalDrawingContent(id);
-      const stored = localContent ? await cloudStorageWrite(drawingContentKey(id), localContent) : { ok: false };
-      if (stored && stored.ok) { uploaded += 1; drawingCloudVerified.add(id); }
-      else missing.push(id);
+      if (!localContent) {
+        localMissing.push(id);
+      } else {
+        const stored = await cloudStorageWrite(drawingContentKey(id), localContent, { baseUpdatedAt: null });
+        if (stored && stored.ok) {
+          uploaded += 1;
+          drawingCloudVerified.add(id);
+        } else if (stored && stored.conflict) {
+          existed += 1;
+          drawingCloudVerified.add(id);
+        } else {
+          cloudErrors.push(describeCloudFailure(stored));
+        }
+      }
+    } else {
+      cloudErrors.push(probe.status ? '探测失败 HTTP ' + probe.status : '探测失败（网络异常）');
     }
-    /* 顺手补齐缩略图：只用手头已有的内容，不为缩略图再下一遍原图 */
-    if (!drawingThumbCache.has(id)) {
+    /* 顺手补齐缩略图：仅在云端缺失且手头有本机原图时条件写入，不为缩略图下载云端原图 */
+    if (item.fileType !== 'pdf' && !drawingThumbCache.has(id)) {
       const source = localContent || await readAnyLocalDrawingContent(id);
       if (source) {
-        try { if (await storeDrawingThumbnail(id, source)) thumbs += 1; } catch (err) { /* 忽略 */ }
+        const thumbProbe = await cloudStorageProbe(drawingThumbKey(id));
+        if (thumbProbe.found === false) {
+          try { if (await storeDrawingThumbnail(id, source)) thumbs += 1; } catch (err) { /* 忽略 */ }
+        }
       }
     }
     done += 1;
-    setStatus('正在同步内容 ' + done + '/' + ids.length + '…');
+    setStatus('正在同步内容 ' + done + '/' + list.length + '…');
   }
+  const errorSummary = cloudErrors.length
+    ? '，云端失败 ' + cloudErrors.length + ' 张（' + [...new Set(cloudErrors)].slice(0, 2).join(' / ') + '）'
+    : '';
   const summary = '同步完成：列表已保存；内容新增 ' + uploaded + ' 张，云端已存在 ' + existed + ' 张' +
     (thumbs ? '，缩略图新增 ' + thumbs + ' 张' : '') +
-    (missing.length ? '，本机缺少内容 ' + missing.length + ' 张' : '') + '。';
+    (localMissing.length ? '，本机缺少内容 ' + localMissing.length + ' 张' : '') +
+    errorSummary + '。';
   setStatus(summary);
-  showToast(summary, missing.length ? 'warn' : 'ok', 9000);
+  showToast(summary, cloudErrors.length ? 'error' : (localMissing.length ? 'warn' : 'ok'), 10000);
   drawingSyncInProgress = false;
   if (button) button.disabled = false;
 }

@@ -1,4 +1,5 @@
 import { jsonResponse, relayUpstream, serverLLMConfig } from './_llm.mjs';
+import { authorizeSession } from '../auth/_shared.mjs';
 
 const MAX_BODY_BYTES = 6 * 1024 * 1024; // 视觉请求包含 base64 图片，需要比纯文本更大的上限
 const MAX_TOKENS_CEILING = 4000;
@@ -25,6 +26,9 @@ function validMessage(item) {
 // 对话补全代理：上游地址与密钥全部取自服务端环境变量；
 // 请求方只能选择模型 id、消息与采样参数，防止密钥被引到任意主机。
 export async function onRequestPost({ request, env }) {
+  // 使用共享服务端密钥的生成请求属于付费能力；只读账号仍可查看模型状态与列表。
+  const authorization = await authorizeSession(env, request, { write: true });
+  if(authorization.response) return authorization.response;
   const config = serverLLMConfig(env);
   if(!config.configured) return jsonResponse({ error: '服务端未配置模型密钥（LLM_API_KEY），请在 Cloudflare 环境变量中设置。' }, 400);
 
@@ -33,7 +37,10 @@ export async function onRequestPost({ request, env }) {
 
   let body;
   try {
-    body = await request.json();
+    const raw = await request.text();
+    // Content-Length 可能缺失或不准确，必须对实际 UTF-8 请求体再次校验。
+    if(new TextEncoder().encode(raw).length > MAX_BODY_BYTES) return jsonResponse({ error: '请求体过大。' }, 413);
+    body = JSON.parse(raw);
   } catch {
     return jsonResponse({ error: '请求体不是有效 JSON。' }, 400);
   }

@@ -27,8 +27,12 @@ node scripts/sync-dist.mjs --check  # 只检查，有漂移时退出码 1（CI/�
 
 ```bash
 node scripts/sync-dist.mjs --check
-for t in tests/*.test.mjs; do node "$t" || break; done   # 包含超温模块与既有回归
-python tests/run-assistant-browser.py                    # 真实 Edge 冒烟（7 项）
+for t in tests/*.test.mjs; do node "$t" || exit 1; done  # 包含超温模块与既有回归
+python tests/run-assistant-browser.py                    # 真实 Edge 助手流程
+python tests/run-import-ux-browser.py                    # 真实 Edge 导入流程
+python tests/run-prediction-browser.py                   # 真实 Edge 预测流程
+python tests/resolve_d1_id.test.py
+python -m unittest tests/test_clean_boiler_film_records.py tests/test_clean_overtemperature_report.py
 ```
 
 ## 3. 模型配置的唯一真相是 localStorage
@@ -51,39 +55,47 @@ INIT 时 `loadLLMConfigToForm()` 负责回填表单并刷新 `#llm-status` 状�
 
 | 链路 | 处理方式 | 实现 |
 | --- | --- | --- |
-| 助手分析卡片 | **接地过滤**：结论必须引用给定向数据，否则整条丢弃并计数 | `parseModelAnalysis` / `isGrounded` |
-| 页面深度分析、单管综合分析 | **数值审计**：只提示不改写，列出无本地依据的数值 | `auditLLMText` → `auditNumericClaims` |
+| 助手分析卡片 | **逐项数值过滤**：每个可检验数值都须匹配证据及单位；一句中一个真数字不能为其他虚构数字背书，标题/建议同样检查 | `parseModelAnalysis` / `isGrounded` |
+| 页面深度分析、单管综合分析 | **数值一致性审计**：保留报告原文，列出无匹配证据的值，并明确审计状态 | `auditLLMText` → `auditNumericClaims` |
 
-审计只认「带小数或带计量单位」的数值（5.55mm、168HB、82%），建议里的纯数量（12 根）不报，
-否则提示会被忽略。新增任何调用大模型的入口，都要接一次审计。
+不得生成整数四舍五入白名单，也不得将普通小数任意缩放成百分比。管码/位置编号中的数字、样本数量不能给壁厚、硬度或寿命主张提供测量依据；日历年份也须来自实际证据。聚合事实保留来源标识、标签、规范单位与分析范围，仍不等于完整的逐主张对象/时点/因果证明。
+
+报告审计区分 `passed`、`failed`、`unknown`、`not_applicable`。证据不足、模块不可用或异常时返回 `ok:false` 与 `skipped:true`，不得显示“校验通过”；无可检验数值的定性报告不冒充已完成数值审计。报告链路继续忽略“建议排查 12 根”这类纯建议数量；助手 insight 维持更严格的全数字过滤，无数字的合理定性建议仍可保留在 advice 中。新增模型入口必须接入审计，并测试 unknown/skipped 调用分支。
+
+本地风险筛查通过 `classifyInspectionFindings()` 区分已确认、否定、疑似及相互矛盾的记录；不得仅凭“裂纹”等词或正常检测记录数量加分，同一源事实不跨分类重复累加。规则保留原句和待核状态，不能宣称等同于专家确认。
+
+测厚/硬度使用严格日历日期及真实日间隔。月/年精度保留原意，不补造日期拟合；同月不同日的测量必须保留，同日聚合须保留关联的原始观察。相关行为回归见 `tests/ai-evidence-facts.test.mjs`、`tests/assistant-numeric-grounding.test.mjs`。
 
 ## 5. 多设备并发与覆盖保护
 
-业务数据是 `localStorage` 缓存 + KV 云端，云端写入是整包覆盖，所以分两层防护。
+业务数据仍是 `localStorage` 缓存 + KV 云端整包保存。本批采用“最后确认的共同基线 + 本机当前值 + 云端当前值”的三方比较；它是现有存储结构上的过渡保护，不是完整的离线同步协议。不得按客户端时钟判断哪一侧拥有完整数据，也不得默认同键以本机为准。
 
 ### 5.1 启动载入（`bootstrapCloudStorage()`）
 
-- 每次 `saveDB()` 会写 `boiler_user_db_local_at`（本机最后写入时间）。
-- 启动时比较云端 `updated_at` 与本机时间：
-  - 本机更新（`localAt > remoteAt + 2s`）：**保留本机**，排队上传，提示"本机数据比云端新"。
-  - 云端更新：先把本机数据备份到 `boiler_user_db_backup`（材料库同理备份到
-    `boiler_material_library_backup`），再载入云端版本，并在「维护记录」留一条系统日志。
+- `boiler_user_db_local_at` 仅作为本机写入信息，不再授权整包覆盖。
+- 每个受保护业务键把实际读取/确认的云端快照与 `updatedAt` 存为 `boiler_cloud_baseline:<key>`；必须深拷贝，避免后续原地编辑修改基线。
+- 启动读取本机缓存、已确认基线和云端快照后先比较再决定保存，不把刚读取的云端版本直接作为旧本机包的覆盖依据。
+- 独立新增可保留双方；基线明确时可合并不重叠的字段修改。未知基线下的同身份分歧、同字段分歧、删改冲突或重复身份停止自动保存，保留本机和云端副本供核对。
+- 本机缓存损坏时先备份原始内容，再采用有效云端数据，不允许“损坏缓存 + 较新时间”上传为空库。基线持久化失败时下次启动保守处理，不能退回按时钟覆盖。
+- 并行启动读取在实际消费前复检本页版本，忽略保存 ACK 之前发出的旧 GET。缓存或备份写入失败只暂停相应业务键并保留冲突副本，不中断其他数据初始化；基线持久化失败时清除旧持久基线，防止下次启动误判远端回退。
 
-### 5.2 页面打开后的并发保存（乐观版本 + 并集合并）
+### 5.2 页面打开后的并发保存（共同基线 + 条件提交）
 
 启动比较只管载入那一刻；页面打开后两端同时编辑必须另有机制：
 
 - `PUT /api/storage/<key>` 支持可选 `baseUpdatedAt`，服务端与 `app_kv.updated_at` 精确比对，
   不匹配返回 `409 { error: 'conflict', updatedAt }`；不传则保持旧的**无条件写入**（其他键兼容）。
-- 前端 `cloudStorageWrite()` / `saveCloudValueWithMerge()`：业务键
-  （`boiler_user_db`、`boiler_material_library`、`boiler_design_drawings_meta`）带版本写入，
-  冲突后拉取云端值、按业务键**并集合并**（同键保留本机），写回本地并重试，最多 3 次。
+- 前端 `cloudStorageWrite()` / `saveCloudValueWithMerge()` 对
+  `boiler_user_db`、`boiler_material_library`、`boiler_design_drawings_meta` 使用共同基线和版本条件；首次保存尚无匹配基线时也须先读云端并比较。
+- 收到 409 后重新读取云端，与确认基线做三方比较；仅在无歧义时合并并重试，最多 3 次。
   - 事件：优先 `sourceId`，其次 `ts`，最后内容键；更换：`ts` 或旧码+新码+日期+原因。
   - 材料库：`materialKey()`；图纸：`id`。
-  - 合并结果写入「维护记录」系统日志并 toast 提示"云端新增 N 条 / 同键冲突 M 条保留本机"。
-  - 连续冲突仍失败时保留本机数据并提示导出备份后刷新，**绝不静默覆盖**。
-- 说明：这是并集，不做删除传播——本机删除的记录可能在下次合并时被云端副本带回，
-  这是"不丢记录"优先的既定取舍。
+  - 同一字段两端修改、删除与编辑并发、同身份不同新增以及一侧存在重复身份时，不自动选边覆盖。
+  - 冲突信息以 `boiler_cloud_conflict:<key>` 保存本机值、云端值、基线及冲突路径；可通过“导出同步冲突副本”下载双方内容。存储配额不足时仍提示并保留可用内存副本，关页前应导出。
+  - 已知基线可识别单边删除；这不等于已有持久删除墓碑。缺基线或身份不可靠时必须停止有歧义的处理，不能承诺全部删除语义均已解决。
+  - 连续版本冲突或网络失败保留本机工作；内存排队不等于云端已确认。
+- 核心事件仍沿用来源ID/旧 `ts` 等身份，尚无全量 UUID、持久 outbox 或 tombstone；离线关页恢复、身份迁移和记录级修订仍是后续工作。相关回归见 `tests/cloud-baseline-runtime.test.mjs`，不能用定向测试代替最终整合验证。
+- 防抖保存和图纸直接保存共用每键串行链，出队读取当前值，基线只记录实际序列化发送并获确认的快照。“清理本机缓存”递增保存代次、取消旧定时器及待保存项；此前排队任务及迟到响应不得继续把空库上传为删除，也不得重新建立已清理的基线。
 
 ### 5.3 大值分块（`/api/storage/[key]`）
 
@@ -106,6 +118,8 @@ INIT 时 `loadLLMConfigToForm()` 负责回填表单并刷新 `#llm-status` 状�
 - 元数据经 `normalizeDrawingMeta()` 校验（id 字符集/长度、类型、字符串截断）后才进入界面；
   卡片改用 `data-drawing-*` 事件委托，不再拼接内联 `onclick`。
 - 上传只有在内容键与元数据都确认成功后才提示"已保存"；改名/删除失败回滚并提示。
+- 元数据启动同步也使用三方比较。缓存缺失、损坏或包含无效条目时清除旧基线，保留原缓存字节和可用条目；合法 `[]` 保持删除语义，不从旧 legacy 数组复活图纸。
+- 旧原图迁移先读取对应内容键：相同内容复用，不同内容停止；缺失时以 `baseUpdatedAt:null` 条件创建，409 后仅复读相同内容才可继续。迁移等待期间重新核对最新列表与版本，全部内容和元数据确认后才清旧缓存。此保护不等于已经实现原图回收事务或持久删除墓碑。
 
 ### 5.5 跨设备读取速度（缩略图 / 存在性探测）
 
@@ -123,6 +137,12 @@ INIT 时 `loadLLMConfigToForm()` 负责回填表单并刷新 `#llm-status` 状�
 `clearLocalData()` 只删 `boiler_user_db` / `boiler_user_db_local_at` / `boiler_user_db_backup`，
 **不调用 `saveDB()`、不排队上传空库**；已登录云端时提示后刷新重新载入，未登录时明确告知无法恢复。
 `tests/local-clear.test.mjs` 锁定该行为。
+
+### 5.7 服务端角色授权
+
+共享 KV、温度写接口和会消耗模型额度的聊天代理复用 `functions/api/auth/_shared.mjs` 的 `authorizeSession()`。角色以当前会话关联的用户表为准；viewer 与未知角色写入返回 403，未登录返回 401，旧 `user`、`editor`、`admin` 保持写入兼容。URL、请求头、请求体中的角色声明及前端测试角色不能提升服务端权限。
+
+自己的密码管理独立验证身份，不与共享数据写权限混为一谈。该保护是现有接口上的角色门禁，尚未实现完整的机组/资源范围授权与全部业务 schema 迁移。相关回归见 `tests/auth-role-authorization.test.mjs`；未核验生产账号分配，也未部署本批变更。
 
 
 ## 6. 超温模块的共享存储与验证

@@ -1,0 +1,186 @@
+/* 检修分布 & 历次检修检测/换管工作量 · 高质感可视化画布与交互样式 */
+.wv-panel {
+  min-width:0; max-width:100%; box-sizing:border-box;
+  --wv-plot-height:14.5rem;
+  --wv-month-label-height:3.3rem;
+  --wv-grid:color-mix(in srgb,var(--text) 14%,transparent);
+  border-radius:14px;
+  border:1px solid var(--line, rgba(128,150,170,.24));
+  background:linear-gradient(160deg, var(--surface-glass-1, var(--bg-1)), var(--surface-glass-2, var(--bg-2)));
+  box-shadow:var(--shadow-card, 0 8px 28px rgba(0,0,0,.08));
+}
+.wv-panel .wv-heading, .wv-panel .wv-tools, .wv-panel .wv-modes { display:flex; align-items:center; flex-wrap:wrap; gap:.55rem .85rem; }
+.wv-panel .wv-heading { justify-content:space-between; padding-bottom:.65rem; border-bottom:1px solid var(--line-subtle, var(--line)); }
+.wv-panel h3 { margin:0; font-size:1.08rem; font-weight:700; color:var(--text-hi, var(--text)); display:flex; align-items:center; gap:.5rem; }
+.wv-panel h3::before { content:''; width:4px; height:16px; border-radius:2px; background:var(--accent); flex:none; }
+.wv-panel .wv-scope { margin:.65rem 0 .25rem; font-weight:600; font-size:.86rem; color:var(--text-hi, var(--text)); overflow-wrap:anywhere; }
+.wv-panel .wv-note, .wv-panel .wv-tools>span { color:var(--text-dim); font-size:.8rem; line-height:1.65; }
+.wv-panel .wv-note { margin:0 0 .75rem; }
+.wv-panel .wv-insight {
+  margin:.65rem 0 .85rem;
+  padding:.6rem .9rem;
+  border-radius:10px;
+  background:color-mix(in srgb,var(--accent) 8%, var(--surface-sunken, transparent));
+  border:1px solid color-mix(in srgb,var(--accent) 26%, transparent);
+  color:var(--text-hi, var(--text));
+  font-size:.86rem;
+  font-weight:600;
+}
+
+/* 图例胶囊 */
+.wv-panel .wv-legend { display:flex; flex-wrap:wrap; gap:.45rem .65rem; margin:.65rem 0 .85rem; padding:0; list-style:none; color:var(--text-hi, var(--text)); font-size:.78rem; }
+.wv-panel .wv-legend li {
+  display:flex; align-items:center; gap:.4rem;
+  padding:.26rem .62rem;
+  border-radius:99px;
+  background:var(--surface-sunken, rgba(120,140,160,.09));
+  border:1px solid var(--line-subtle, var(--line));
+  font-weight:500;
+}
+.wv-panel .wv-swatch { width:.72rem; height:.72rem; border-radius:3px; background:var(--wv-tone); flex:none; }
+.wv-panel [data-tone="cyan"] { --wv-tone:linear-gradient(180deg, color-mix(in srgb, var(--accent) 95%, #fff), var(--accent)); }
+.wv-panel [data-tone="violet"] { --wv-tone:linear-gradient(180deg, #b395f0, #8a64d6); }
+.wv-panel [data-tone="green"] { --wv-tone:linear-gradient(180deg, color-mix(in srgb, var(--ok) 92%, #fff), var(--ok)); }
+.wv-panel [data-tone="blue"] { --wv-tone:linear-gradient(180deg, #6b96f2, #4370d6); }
+.wv-panel [data-tone="pink"] { --wv-tone:linear-gradient(180deg, #e08ecc, #c264ab); }
+.wv-panel [data-tone="mint"] { --wv-tone:linear-gradient(180deg, #5ec9b6, #3ca390); }
+.wv-panel [data-tone="gray"] { --wv-tone:linear-gradient(180deg, #92a9c4, #6c839e); }
+.wv-panel [data-tone="replacement"] { --wv-tone:repeating-linear-gradient(135deg,#efd97a 0 4px,#a88a28 4px 8px); }
+.wv-panel [data-tone="missing"] { --wv-tone:repeating-linear-gradient(135deg,#99adc7 0 4px,#6d7f99 4px 8px); }
+.wv-panel [data-tone="warn"] { --wv-tone:linear-gradient(90deg, var(--warn), color-mix(in srgb, var(--warn) 82%, #ffd275)); }
+.wv-panel [data-tone="danger"] { --wv-tone:linear-gradient(90deg, var(--danger), color-mix(in srgb, var(--danger) 82%, #ff8585)); }
+.wv-panel [data-tone="unknown"] { --wv-tone:repeating-linear-gradient(135deg,var(--warn) 0 4px,var(--warn-deep,#815711) 4px 8px); }
+
+/* 切换胶囊 */
+.wv-panel .wv-modes {
+  display:inline-flex;
+  padding:4px;
+  gap:4px;
+  margin-bottom:.35rem;
+  border-radius:10px;
+  background:var(--surface-sunken, rgba(120,140,160,.1));
+  border:1px solid var(--line-subtle, var(--line));
+}
+.wv-panel .wv-modes .btn {
+  border-color:transparent;
+  border-radius:7px;
+  min-height:32px;
+  padding:.25rem .8rem;
+  font-size:.82rem;
+  font-weight:600;
+  color:var(--text-dim);
+  background:transparent;
+}
+.wv-panel .wv-modes .btn[aria-pressed="true"] {
+  background:var(--bg-1, #fff);
+  border-color:color-mix(in srgb, var(--accent) 42%, transparent);
+  color:var(--accent);
+  box-shadow:0 2px 10px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+/* 堆叠柱图 & 检修分布画布 */
+.wv-panel .wv-month-chart, .wv-panel .wv-heat-chart {
+  padding:.9rem 1rem;
+  border-radius:12px;
+  background:var(--surface-sunken, rgba(120,140,160,.05));
+  border:1px solid var(--line-subtle, var(--line));
+}
+.wv-panel .wv-axis-name, .wv-panel .wv-month-axis, .wv-panel .wv-heat-axis { color:var(--text-dim); font-size:.73rem; font-weight:600; font-variant-numeric:tabular-nums; }
+.wv-panel .wv-axis-name { margin:0 0 .35rem; }
+.wv-panel .wv-month-layout { display:grid; grid-template-columns:max-content minmax(0,1fr); }
+.wv-panel .wv-month-axis { position:relative; display:grid; justify-items:end; min-width:2.6rem; height:var(--wv-plot-height); margin-top:1.9rem; padding-right:.6rem; }
+.wv-panel .wv-month-axis span { position:relative; grid-area:1/1; align-self:end; height:0; inset-block-end:var(--wv-pos); line-height:0; }
+.wv-panel .wv-month-scroll { overflow-x:auto; min-width:0; overscroll-behavior-inline:contain; }
+.wv-panel .wv-month-timeline {
+  position:relative; display:grid; grid-template-columns:repeat(var(--wv-months),minmax(7.2rem,1fr));
+  width:100%; min-width:calc(var(--wv-months) * 7.2rem); padding-top:1.9rem;
+}
+.wv-panel .wv-month-grid { position:absolute; inset:1.9rem 0 var(--wv-month-label-height); pointer-events:none; border-inline-start:1px solid var(--wv-grid); }
+.wv-panel .wv-gridline { position:absolute; inset-inline:0; bottom:var(--wv-pos); border-top:1px dashed var(--wv-grid); }
+.wv-panel .wv-month-item { position:relative; min-width:0; padding-bottom:var(--wv-month-label-height); }
+.wv-panel .wv-month-plot { position:relative; height:var(--wv-plot-height); }
+.wv-panel :is(.wv-month-hit,.wv-heat-label,.wv-segment,.wv-exact) {
+  box-sizing:border-box; margin:0; border:0; border-radius:.35rem; padding:0; font:inherit; color:inherit; background:none; cursor:pointer;
+}
+.wv-panel .wv-month-hit { position:absolute; inset:-1.65rem .28rem calc(-1 * var(--wv-month-label-height)); border-radius:8px; transition:background .16s ease; }
+.wv-panel .wv-month-stack {
+  position:absolute; bottom:0; left:50%; transform:translateX(-50%); width:58%; max-width:3.8rem; height:var(--wv-size);
+  display:flex; flex-direction:column-reverse; pointer-events:none;
+  border-radius:6px 6px 2px 2px; overflow:hidden;
+  box-shadow:0 4px 14px rgba(0,0,0,.12);
+}
+.wv-panel .wv-month-stack .wv-segment { width:100%; height:var(--wv-size); }
+.wv-panel .wv-month-value {
+  position:absolute; bottom:calc(var(--wv-month-label-height) + var(--wv-ratio) * var(--wv-plot-height) + .25rem); inset-inline:0; pointer-events:none;
+  text-align:center; color:var(--text-hi, var(--text)); font-size:.82rem; font-weight:700; line-height:1.2; font-variant-numeric:tabular-nums;
+}
+.wv-panel .wv-month-label {
+  position:absolute; inset:auto 0 0; display:grid; place-items:center; height:var(--wv-month-label-height);
+  padding:0 .3rem; text-align:center; line-height:1.3; overflow-wrap:anywhere;
+  font-size:.77rem; font-weight:600; color:var(--text-mid, var(--text)); font-variant-numeric:tabular-nums;
+}
+.wv-panel .wv-month-hit:hover, .wv-panel .wv-month-hit[aria-pressed="true"] { background:color-mix(in srgb,var(--accent) 12%,transparent); }
+.wv-panel .wv-month-hit:is(:hover,[aria-pressed="true"]) .wv-month-label, .wv-panel .wv-heat-label:is(:hover,[aria-pressed="true"]) { color:var(--accent); }
+
+.wv-panel .wv-heat-chart { display:grid; gap:.45rem; }
+.wv-panel .wv-heat-axis { display:flex; justify-content:space-between; padding-bottom:.25rem; border-bottom:1px solid var(--wv-grid); }
+.wv-panel .wv-heat-item {
+  padding:.35rem .55rem .45rem;
+  border-radius:9px;
+  background:var(--bg-1, rgba(255,255,255,.02));
+  border:1px solid var(--line-subtle, transparent);
+  transition:border-color .16s ease, box-shadow .16s ease;
+}
+.wv-panel .wv-heat-item:hover { border-color:color-mix(in srgb, var(--accent) 40%, transparent); box-shadow:0 3px 12px rgba(0,0,0,.05); }
+.wv-panel .wv-heat-label { display:flex; align-items:center; justify-content:space-between; gap:.5rem; text-align:start; width:100%; min-height:1.8rem; font-size:.83rem; font-weight:650; color:var(--text-hi, var(--text)); overflow-wrap:anywhere; }
+.wv-panel .wv-heat-total { white-space:nowrap; color:var(--text-dim); font-size:.78rem; font-weight:600; font-variant-numeric:tabular-nums; }
+.wv-panel .wv-heat-track { min-width:0; height:1.85rem; margin-top:.2rem; border-radius:6px; overflow:hidden; background:var(--surface-sunken); box-shadow:inset 0 1px 2px rgba(0,0,0,.1), inset 0 0 0 1px var(--wv-grid); }
+.wv-panel .wv-heat-stack { display:flex; height:100%; width:var(--wv-size); }
+.wv-panel .wv-heat-stack .wv-segment { width:var(--wv-size); height:100%; }
+.wv-panel .wv-segment {
+  display:grid; place-items:center; flex:none; min-width:0; min-height:0; border-radius:0; background:var(--wv-tone); pointer-events:auto;
+  position:relative; box-shadow:inset 0 0 0 .5px color-mix(in srgb,#081322 45%,transparent);
+  transition:filter .14s ease;
+}
+.wv-panel .wv-segment:hover { filter:brightness(1.08); }
+.wv-panel .wv-segment span {
+  display:block; max-width:100%; box-sizing:border-box; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; pointer-events:none;
+  padding:1px .36rem; border-radius:4px; font-size:.7rem; font-weight:600; color:#fff; background:rgba(12,24,38,.72); backdrop-filter:blur(4px); font-variant-numeric:tabular-nums;
+}
+.wv-panel .wv-segment:is(:hover,[aria-pressed="true"],:focus-visible) { z-index:1; outline:1.5px solid var(--text-hi, var(--text)); outline-offset:-1px; }
+.wv-panel .wv-segment:is([aria-pressed="true"],:focus-visible) { outline-width:2px; box-shadow:inset 0 0 0 1px #15202d; }
+.wv-panel button:not(.wv-segment):focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+
+.wv-panel .wv-breakdown { margin-top:.8rem; border-top:1px dashed var(--line-subtle, var(--line)); padding-top:.4rem; }
+.wv-panel .wv-breakdown summary { cursor:pointer; padding:.35rem 0; font-size:.82rem; font-weight:600; color:var(--accent); }
+.wv-panel .wv-scroll { overflow:auto; max-width:100%; max-height:24rem; overscroll-behavior:contain; border-radius:8px; border:1px solid var(--line-subtle, var(--line)); }
+.wv-panel .wv-scroll table { width:100%; border-collapse:separate; border-spacing:0; font-variant-numeric:tabular-nums; }
+.wv-panel .wv-scroll td, .wv-panel .wv-scroll th { padding:.36rem .55rem; text-align:left; font-family:inherit; font-size:.81rem; }
+.wv-panel .wv-scroll th, .wv-panel .wv-matrix td { white-space:nowrap; }
+.wv-panel .wv-matrix td { text-align:center; padding:.18rem; }
+.wv-panel .wv-matrix th:not(:first-child) { text-align:center; }
+.wv-panel .wv-exact { width:100%; min-height:2.4rem; padding:.25rem .45rem; font-weight:600; border-radius:6px; }
+.wv-panel .wv-exact:is(:hover,[aria-pressed="true"]) { box-shadow:inset 0 0 0 1.5px var(--accent); background:color-mix(in srgb,var(--accent) 10%,transparent); }
+.wv-panel .wv-code { color:var(--accent); background:none; border:0; cursor:pointer; font:inherit; font-family:'Consolas',monospace; text-decoration:underline; text-underline-offset:.16em; }
+.wv-panel .wv-drill:not(:empty) {
+  border-radius:10px;
+  border:1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  border-inline-start:4px solid var(--accent);
+  background:color-mix(in srgb, var(--accent) 4%, var(--bg-1, transparent));
+  margin-top:.85rem;
+  padding:.75rem .9rem;
+}
+.wv-panel .wv-tools { margin:.35rem 0 .5rem; justify-content:space-between; }
+.wv-panel .wv-drill td { max-width:32rem; overflow-wrap:anywhere; }
+.wv-panel .wv-empty { padding:1.1rem 0; color:var(--text-dim); text-align:center; }
+.wv-panel .wv-sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+
+@media(max-width:600px) {
+  .wv-panel { --wv-plot-height:10.5rem; }
+  .wv-panel .wv-month-chart, .wv-panel .wv-heat-chart { padding:.6rem; }
+  .wv-panel .wv-scroll { max-height:20rem; }
+  .wv-panel :is(.wv-exact,.wv-code,.btn) { min-height:44px; }
+  .wv-panel .wv-heat-track { height:2.3rem; }
+  .wv-panel .wv-matrix th[scope="row"] { white-space:normal; min-width:5.3rem; }
+  .wv-panel .wv-drill table { min-width:40rem; }
+}

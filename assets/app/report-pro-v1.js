@@ -366,6 +366,8 @@
     const parts = ['<h4>可视化分析 · ' + esc(title) + '</h4>'];
     if (metrics.length) parts.push('<div class="llm-viz-metrics">' + metrics.map(m => m.outerHTML).join('') + '</div>');
     if (svg) parts.push('<figure class="llm-viz-chart">' + svg.outerHTML + '</figure>');
+    const values = viz.querySelector('.chart-data-table');
+    if (values) parts.push(values.outerHTML);
     if (insights.length) parts.push('<ul class="llm-viz-insights">' + insights.map(li => '<li>' + esc(li.textContent) + '</li>').join('') + '</ul>');
     section.innerHTML = parts.join('');
     const existing = view.querySelectorAll('.llm-report-viz');
@@ -376,6 +378,34 @@
     markDirty();
     section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     toast('已加入「' + title + '」到报告，可继续编辑或直接保存。', 'ok');
+  };
+
+  /* 业务图以快照加入草稿，筛选范围不同的快照可以并存。 */
+  window.addOperationalVizToReport = function ({ title, scope, unit, columns, rows, svg } = {}) {
+    const view = reportView();
+    if (!view || !title || !Array.isArray(columns) || !columns.length || !Array.isArray(rows) || !rows.length) {
+      toast('当前视图没有可加入报告的数据。', 'warn');
+      return false;
+    }
+    const section = document.createElement('div');
+    section.className = 'llm-report-section llm-report-viz';
+    section.dataset.operationalKey = JSON.stringify([title, scope, unit]);
+    section.innerHTML = '<h4>' + esc(title) + '</h4><p>' + esc([scope, unit].filter(Boolean).join(' · ')) + '</p>';
+    if (svg && svg.localName === 'svg' && svg.isConnected) {
+      const figure = document.createElement('figure');
+      figure.className = 'llm-viz-chart';
+      figure.appendChild(svg.cloneNode(true));
+      section.appendChild(figure);
+    }
+    const table = document.createElement('table');
+    table.innerHTML = '<thead><tr>' + columns.map(value => '<th>' + esc(value) + '</th>').join('') + '</tr></thead><tbody>' + rows.map(row => '<tr>' + columns.map((_, i) => '<td>' + esc(row[i]) + '</td>').join('') + '</tr>').join('') + '</tbody>';
+    section.appendChild(table);
+    Array.from(view.children).filter(node => node.textContent.includes(PLACEHOLDER_HINT) && !node.classList.contains('llm-report-section')).forEach(node => node.remove());
+    const previous = Array.from(view.querySelectorAll('[data-operational-key]')).find(node => node.dataset.operationalKey === section.dataset.operationalKey);
+    if (previous) previous.replaceWith(section); else view.appendChild(section);
+    markDirty();
+    toast('已加入总览的专业分析报告草稿：' + title, 'ok');
+    return true;
   };
 
   /* ---------------- 6. 报告 DOM → DOCX 模型 ---------------- */

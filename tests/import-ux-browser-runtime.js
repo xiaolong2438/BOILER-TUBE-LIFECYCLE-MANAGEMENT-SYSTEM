@@ -34,6 +34,9 @@ window.runImportUxTests = async function () {
   const makeFile = (content, name, type) => new File([content], name, { type: type || 'text/csv' });
 
   await test('助手面板挂载并可用', async () => {
+    const lazyLauncher = document.getElementById('assistant-lazy-launcher');
+    assert(lazyLauncher, 'on-demand assistant launcher missing');
+    lazyLauncher.click();
     const ok = await until(() => window.BTAssistant && document.getElementById('assistantLauncher') && document.getElementById('assistantPanel'));
     assert(ok, 'launcher or panel not mounted');
     window.BTAssistant.open();

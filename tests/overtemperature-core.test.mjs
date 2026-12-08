@@ -513,6 +513,25 @@ test('lifetime summary without commissioning falls back to earliest record expli
   assert.equal(none.bandDurationMs, 0);
 });
 
+test('lifetime summary resolves revisions before filtering voids or commissioning boundaries', () => {
+  const original = record();
+  const voided = record({ revision:2, status:'void' });
+  for (const revisions of [[original, voided], [voided, original]]) {
+    const life = Core.lifetimeSummary(revisions, [config()], point(), { now });
+    assert.equal(life.basis, 'none');
+    assert.equal(life.fromAt, null);
+    assert.equal(life.recordCount, 0);
+    assert.equal(life.durationMs, 0);
+    assert.equal(life.bandDurationMs, 0);
+  }
+  const corrected = record({ revision:2, startAt:t0+2*H, endAt:t0+3*H });
+  const life = Core.lifetimeSummary([original, corrected], [config()], point(), { now });
+  assert.equal(life.fromAt, corrected.startAt, 'a superseded date must not set the lifetime origin');
+  assert.equal(life.durationMs, H);
+  const commissioned = Core.lifetimeSummary([original, corrected], [config()], { ...point(), commissionedAt:t0+H }, { now });
+  assert.equal(commissioned.beforeStartRecordCount, 0, 'superseded revisions are not counted as pre-commissioning evidence');
+});
+
 test('summaries union durations across distinct points rather than adding duplicated exposure', () => {
   const c2 = config({ id:'second-point-config',pointId:'synthetic-point-2' });
   const rs = [record({ endAt:t0+2*H }),record({ id:'second-point-record',pointId:c2.pointId,configId:c2.id,startAt:t0+H,endAt:t0+3*H })];

@@ -142,11 +142,11 @@
     const boiler = document.getElementById('maintenanceBoiler')?.value || 'all';
     const threshold = document.getElementById('maintenanceOverdueThreshold')?.value || '6';
     const surface = document.getElementById('maintenanceSurfaceFilter')?.value || 'all';
-    const rows = filterMaintenanceOverdueRows(buildMaintenanceOverdueRows(year, boiler), threshold, surface).map(row => ({
+    const rows = filterMaintenanceOverdueRows(buildMaintenanceOverdueRows(year, boiler, maintenanceEvidenceOptions()), threshold, surface).map(row => ({
       '优先级': row.priority, '炉号': row.boiler, '管段编码': row.code, '受热面代码': row.sys,
       '受热面': row.label, '位置': row.location, '规格': row.spec, '材质': row.material,
       '上次检查日期': row.lastDate || '未见记录', '上次检查类型': row.lastType,
-      '记录来源': row.lastSource, '距今年限': row.hasRecord ? Number(row.yearsSince.toFixed(1)) : '未见记录',
+      '记录来源': row.lastSource, '距今年限': Number.isFinite(row.yearsSince) ? Number(row.yearsSince.toFixed(1)) : '未见记录',
       '分层': row.bucket, '建议动作': row.action
     }));
     const wb = XLSX.utils.book_new();

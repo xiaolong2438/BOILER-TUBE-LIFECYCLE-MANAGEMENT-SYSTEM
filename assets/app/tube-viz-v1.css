@@ -1,0 +1,229 @@
+/* 管段综合分析：壁厚裕量、硬度劣化与缺陷证据气泡矩阵 · 高质感可视化样式 */
+#tubeMarginRanking, #tubeFindingsMatrix, .tube-viz { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.tube-viz {
+  overflow-wrap: anywhere;
+  position: relative;
+  border-radius: 14px;
+  border: 1px solid var(--line, rgba(128,150,170,.24));
+  background: linear-gradient(160deg, var(--surface-glass-1, var(--bg-1)), var(--surface-glass-2, var(--bg-2)));
+  box-shadow: var(--shadow-card, 0 8px 28px rgba(0,0,0,.08));
+}
+.tube-viz h3 { margin: .25em 0 0; font-size: 1.12rem; font-weight: 700; color: var(--text-hi, var(--text)); letter-spacing: -.01em; }
+.tube-viz h4 { margin: 1.1rem 0 .35rem; font-size: .95rem; font-weight: 700; color: var(--text-hi, var(--text)); display: flex; align-items: center; gap: .45rem; }
+.tube-viz h4::before { content: ''; width: 4px; height: 14px; border-radius: 2px; background: var(--accent); flex: none; }
+
+.tv-header, .tv-controls { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem; }
+.tv-header { justify-content: space-between; margin-bottom: .85rem; padding-bottom: .75rem; border-bottom: 1px solid var(--line-subtle, var(--line)); }
+.tv-controls { margin: .65rem 0; }
+.tv-controls[aria-label="图表切换"], .tv-controls[aria-label="壁厚裕量分组"], .tv-controls[aria-label="硬度劣化分组"] {
+  display: inline-flex;
+  padding: 4px;
+  gap: 4px;
+  border-radius: 10px;
+  background: var(--surface-sunken, rgba(120,140,160,.1));
+  border: 1px solid var(--line-subtle, var(--line));
+}
+.tv-controls[aria-label="图表切换"] .tv-button,
+.tv-controls[aria-label="壁厚裕量分组"] .tv-button,
+.tv-controls[aria-label="硬度劣化分组"] .tv-button {
+  border-color: transparent;
+  border-radius: 7px;
+  min-height: 34px;
+  padding: .3rem .85rem;
+  font-size: .84rem;
+  font-weight: 600;
+  color: var(--text-dim);
+  transition: background .18s ease, color .18s ease, box-shadow .18s ease, transform .15s ease;
+}
+.tv-controls[aria-label="图表切换"] .tv-button[aria-pressed="true"],
+.tv-controls[aria-label="壁厚裕量分组"] .tv-button[aria-pressed="true"],
+.tv-controls[aria-label="硬度劣化分组"] .tv-button[aria-pressed="true"] {
+  background: var(--bg-1, #fff);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.tv-kicker, .tv-note { color: var(--text-dim); font-size: .8rem; }
+.tv-kicker { font-weight: 700; letter-spacing: .09em; text-transform: uppercase; color: var(--accent); font-size: .72rem; }
+.tv-note, .tv-detail p { margin: .45rem 0; line-height: 1.6; }
+
+.tv-button, .tv-rank { font: inherit; color: inherit; background: transparent; border: 1px solid var(--line, #849198); cursor: pointer; }
+.tv-button, .tv-controls select { min-height: 34px; border-radius: 8px; padding: .28rem .7rem; font-size: .83rem; }
+.tv-button:hover:not(:disabled) { border-color: var(--accent); color: var(--text-hi, var(--text)); }
+.tv-button[aria-pressed="true"], .tv-rank[aria-pressed="true"], .tv-bubble-cell[aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent), 0 4px 16px color-mix(in srgb, var(--accent) 14%, transparent);
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+.tv-button:disabled { opacity: .48; cursor: default; }
+.tube-viz :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 顶部指标概览带 */
+.tv-legend {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: .6rem;
+  margin: .75rem 0;
+  font-size: .82rem;
+}
+.tv-legend > span {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+  padding: .55rem .8rem;
+  border-radius: 10px;
+  background: var(--surface-sunken, rgba(120,140,160,.08));
+  border: 1px solid var(--line-subtle, var(--line));
+  font-weight: 600;
+  color: var(--text-hi, var(--text));
+  font-variant-numeric: tabular-nums;
+}
+.tv-swatch { width: 10px; height: 10px; display: inline-block; border-radius: 3px; background: var(--accent); flex: none; box-shadow: 0 0 8px color-mix(in srgb, currentColor 25%, transparent); }
+
+/* 零基准裕量 & 硬度劣化画布 */
+.tv-ranks {
+  display: grid;
+  gap: .38rem;
+  padding: .75rem .8rem;
+  margin-top: .5rem;
+  border-radius: 12px;
+  background: var(--surface-sunken, rgba(120,140,160,.05));
+  border: 1px solid var(--line-subtle, var(--line));
+  --tv-cols: minmax(10.5rem, 1fr) minmax(8rem, 1.85fr) minmax(8.5rem, .95fr);
+}
+.tv-rank, .tv-axis { display: grid; grid-template-columns: var(--tv-cols); align-items: center; gap: .85rem; border-radius: 9px; padding: .48rem .75rem; text-align: start; }
+.tv-rank {
+  min-width: 0;
+  min-height: 44px;
+  background: var(--bg-1, rgba(255,255,255,.02));
+  border: 1px solid var(--line-subtle, transparent);
+  transition: transform .16s ease, border-color .16s ease, box-shadow .16s ease, background .16s ease;
+}
+.tv-rank:hover {
+  transform: translateX(3px);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-1, transparent));
+  box-shadow: 0 4px 14px rgba(0,0,0,.06);
+}
+.tv-unknown .tv-rank { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
+.tv-code { font-size: .83rem; font-weight: 600; color: var(--text-hi, var(--text)); font-family: 'Consolas', 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
+.tv-value { font-size: .8rem; color: var(--text-dim); font-variant-numeric: tabular-nums; text-align: right; }
+
+.tv-axis { border: 0; padding-block: .2rem .4rem; font-size: .73rem; color: var(--text-dim); font-weight: 600; }
+.tv-axis-track { height: 2.85rem; position: relative; font-variant-numeric: tabular-nums; }
+.tv-axis-track::after { content: ''; position: absolute; bottom: 1.05rem; inset-inline: 3%; border-bottom: 1px solid color-mix(in srgb, var(--text-dim) 45%, transparent); }
+.tv-axis-zero, .tv-axis-near { position: absolute; left: var(--tv-zero); top: 0; transform: translateX(-50%); white-space: nowrap; font-weight: 700; }
+.tv-axis-zero { color: var(--danger); }
+.tv-axis-near { left: var(--tv-near); top: .95rem; color: var(--warn); }
+.tv-axis-end { position: absolute; bottom: 0; white-space: nowrap; font-size: .7rem; opacity: .85; }
+.tv-axis-min { left: 3%; }
+.tv-axis-max { right: 3%; }
+
+.tv-track {
+  height: 24px;
+  display: block;
+  position: relative;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--chart-grid, #849198) 12%, transparent), color-mix(in srgb, var(--chart-grid, #849198) 7%, transparent));
+  border-radius: 6px;
+  box-shadow: inset 0 1px 2px rgba(0,0,0,.08);
+}
+.tv-track::before, .tv-track::after { content: ''; position: absolute; inset-block: 0; z-index: 1; border-left: 1.5px solid color-mix(in srgb, var(--danger) 75%, transparent); left: var(--tv-zero); pointer-events: none; }
+.tv-track::after { left: var(--tv-near); border-left: 1.5px dashed color-mix(in srgb, var(--warn) 78%, transparent); }
+.tv-mark {
+  position: absolute;
+  inset-block: 5px;
+  border-radius: 4px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 82%, transparent), var(--accent));
+  box-shadow: 0 1px 6px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.tv-mark.replace, .tv-swatch.replace { background: linear-gradient(90deg, var(--danger), color-mix(in srgb, var(--danger) 78%, #ff8a8a)); box-shadow: 0 1px 8px color-mix(in srgb, var(--danger) 35%, transparent); }
+.tv-mark.replace-soon, .tv-swatch.replace-soon { background: linear-gradient(90deg, var(--warn), color-mix(in srgb, var(--warn) 80%, #ffd074)); box-shadow: 0 1px 8px color-mix(in srgb, var(--warn) 32%, transparent); }
+.tv-mark.tv-mark-zero { width: 8px !important; height: 8px; inset-block: auto; top: 50%; transform: translate(-50%,-50%); border-radius: 50%; z-index: 2; border: 2px solid var(--bg-1, #fff); }
+
+/* 硬度区间带与实测落点 */
+.tv-hb-track::before, .tv-hb-track::after { display: none; }
+.tv-hb-band {
+  position: absolute;
+  inset-block: 4px;
+  border-radius: 5px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--ok, #16a34a) 22%, transparent), color-mix(in srgb, var(--ok, #16a34a) 14%, transparent));
+  border: 1px solid color-mix(in srgb, var(--ok, #16a34a) 55%, transparent);
+  pointer-events: none;
+}
+.tv-hb-dot {
+  position: absolute;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  transform: translate(-50%,-50%);
+  background: var(--accent);
+  border: 2px solid var(--bg-1, #fff);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 26%, transparent), 0 2px 6px rgba(0,0,0,.22);
+  z-index: 2;
+}
+.tv-hb-dot.replace { background: var(--danger); box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 30%, transparent), 0 2px 8px color-mix(in srgb, var(--danger) 40%, transparent); }
+.tv-hb-dot.replace-soon { background: var(--warn); box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 30%, transparent), 0 2px 8px color-mix(in srgb, var(--warn) 35%, transparent); }
+.tv-hardness .tv-axis-track { height: 1.65rem; }
+.tv-hardness .tv-axis-track::after { bottom: .2rem; }
+
+/* 缺陷证据气泡矩阵 */
+.tv-scroll { max-width: 100%; overflow: auto; border-radius: 12px; border: 1px solid var(--line-subtle, var(--line)); background: var(--surface-sunken, transparent); padding: 4px; }
+.tv-matrix { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; }
+.tv-matrix th, .tv-matrix td { padding: .42rem .5rem; text-align: center; white-space: nowrap; border-bottom: 1px solid var(--line-subtle, var(--line)); border-right: 1px solid var(--line-subtle, var(--line)); font-size: .82rem; }
+.tv-matrix thead th { background: color-mix(in srgb, var(--accent) 7%, var(--bg-1, transparent)); font-weight: 700; color: var(--text-hi, var(--text)); position: sticky; top: 0; z-index: 1; }
+.tv-matrix th:first-child { text-align: left; font-weight: 600; color: var(--text-hi, var(--text)); padding-inline: .75rem; }
+.tv-bubble-cell {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: .15rem;
+  width: 100%;
+  min-width: 7rem;
+  min-height: 5.2rem;
+  padding: .25rem;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  transition: background .16s ease, border-color .16s ease, transform .14s ease;
+}
+.tv-bubble-cell:hover { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: color-mix(in srgb, var(--accent) 7%, transparent); transform: translateY(-1px); }
+.tv-bubble-pair { display: flex; justify-content: center; align-items: center; gap: .2rem; }
+.tv-bubble-item { display: grid; justify-items: center; gap: .12rem; font-size: .72rem; font-weight: 600; }
+.tv-bubble { width: 44px; height: 44px; display: block; filter: drop-shadow(0 2px 6px rgba(0,0,0,.15)); }
+.tv-bubble.confirmed circle { fill: color-mix(in srgb, var(--danger) 85%, transparent); stroke: var(--danger); stroke-width: 1.5; }
+.tv-bubble.uncertain circle { fill: color-mix(in srgb, var(--warn) 14%, transparent); stroke: var(--warn); stroke-width: 2; stroke-dasharray: 3 2; }
+.tv-dot { display: inline-grid; place-items: center; width: 14px; height: 14px; border-radius: 50%; flex: none; font-style: normal; }
+.tv-dot.confirmed { background: var(--danger); }
+.tv-dot.uncertain { border: 2px dashed var(--warn); }
+.tv-dot.negated, .tv-negative, .tv-no-evidence { color: var(--text-dim); }
+.tv-negative { font-size: .74rem; padding: 1px 6px; border-radius: 99px; background: color-mix(in srgb, var(--text-dim) 10%, transparent); }
+
+/* 展开核对详情卡 */
+.tv-detail, .tv-empty {
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  border-inline-start: 4px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg-1, transparent));
+  margin-top: .85rem;
+  padding: .75rem 1rem;
+  box-shadow: 0 4px 16px rgba(0,0,0,.05);
+}
+.tv-detail ol, .tv-detail ul { padding-inline-start: 1.4rem; }
+.tv-detail li { margin: .5rem 0; }
+.tv-detail summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+
+@media(max-width: 700px) {
+  .tv-ranks { --tv-cols: minmax(0,1fr); padding: .5rem; }
+  .tv-rank, .tv-axis, .tv-unknown .tv-rank { grid-template-columns: var(--tv-cols); gap: .3rem; }
+  .tv-value { text-align: left; }
+  .tv-axis-caption { display: none; }
+  .tv-track { height: 22px; }
+  .tv-mark:not(.tv-mark-zero) { inset-block: 4px; }
+  .tv-controls label { min-width: 0; }
+  .tv-controls select { max-width: 100%; }
+}

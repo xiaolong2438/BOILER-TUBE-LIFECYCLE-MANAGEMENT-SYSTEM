@@ -32,6 +32,11 @@
   const NUM_KEYS = ['posFrom', 'posTo', 'pos2From', 'pos2To', 'tubeFrom', 'tubeTo'];
   const ARRAY_KEYS = ['spaces', 'dirs', 'parts', 'corners', 'layers', 'nozzles'];
   const S = { root: null, tab: 'analysis', filters: { unit: '', sys: '', pointId: '', q: '', from: '', to: '' }, tubeCode: '', points: new Map(), configs: new Map(), records: new Map(), options: new Set(), optionCursor: null, optionsLoaded: false, optionTotal: null, summary: null, list: null, page: 0, cursor: '', stack: [], next: null, total: null, busy: false, saving: false, epoch: 0, serverTime: null, syncedAt: null, error: '', notice: '', draft: null, storedDraft: null, storageWarning: '', formErrors: [], conflict: null, preview: null, history: null, historyEpoch: 0, allPointsLoaded: false, import: null };
+  let analysisView = 'overview';
+  let timeline = null; // Snapshot backing the currently rendered lanes, detail and report.
+  let timelineSelection = null;
+  let summaryScope = null;
+  const hiddenTimelinePoints = new Set();
   let refreshFlight = null;
   let optionsFlight = null;
   let importLoad = null;
@@ -232,6 +237,9 @@
         data.summary = data.tubeEvidence.summary;
         data.byPoint = data.tubeEvidence.points;
       }
+      const nextScope = { ...q, tubeCode };
+      if (JSON.stringify(nextScope) !== JSON.stringify(summaryScope)) hiddenTimelinePoints.clear();
+      summaryScope = nextScope;
       S.summary = data;
       data.byPoint.forEach(row => { if (row.point) S.points.set(row.point.id, row.point); (row.configs || []).forEach(c => S.configs.set(c.id, c)); });
       if (tab === 'points') {
@@ -290,6 +298,10 @@
     const total = Math.round(ms / 1000), hours = Math.floor(total / 3600), minutes = Math.floor(total % 3600 / 60), seconds = total % 60;
     return (hours ? hours + ':' + pad2(minutes) : String(minutes)) + ':' + pad2(seconds);
   }
+  function preciseDuration(ms) {
+    const seconds = Math.round(ms / 1000);
+    return Math.floor(seconds / 3600) + ':' + pad2(Math.floor(seconds / 60) % 60) + ':' + pad2(seconds % 60);
+  }
   const POINT_COLORS = ['#33d6ff', '#4ade80', '#fbbf24', '#f472b6', '#a78bfa', '#fb923c', '#22d3ee', '#f87171'];
   function heatmapBuckets(intervals) {
     const cells = Array.from({ length: 7 }, () => Array(24).fill(0));
@@ -306,43 +318,52 @@
     });
     return cells;
   }
-  function renderMonthlyPointTrend(rows) {
-    const matrix = monthPointMatrix(rows, 12);
-    if (!matrix.months.length || !matrix.items.length) return '<figure class="ot-chart"><figcaption>月份 × 测点累计趋势</figcaption><p class="ot-viz-empty">当前筛选窗口没有已核定的超温区间。</p></figure>';
+  function renderPointTrend(matrix, keys, yearly) {
+    const title = yearly ? '年度 × 测点累计趋势' : '月份 × 测点累计趋势';
+    if (!keys.length || !matrix.items.length) return '<figure class="ot-chart"><figcaption>' + title + '</figcaption><p class="ot-viz-empty">当前筛选窗口没有已核定的超温区间。</p></figure>';
     const points = matrix.items.slice(0, 8);
-    const colorOf = item => POINT_COLORS[matrix.items.indexOf(item) % POINT_COLORS.length];
+    const colorOf = item => POINT_COLORS[points.indexOf(item)];
+    const period = yearly ? 'year' : 'month', drill = yearly ? 'focusYearPoint' : 'focusMonthPoint';
     const width = 820, height = 250, left = 58, right = 16, top = 24, bottom = 44;
     const plotW = width - left - right, plotH = height - top - bottom;
     const max = Math.max(1, ...points.reduce((all, item) => all.concat(item.cells.map(cell => cell.ms)), []));
-    const step = plotW / matrix.months.length;
-    const groupW = Math.min(58, step * 0.78), barW = Math.max(3, groupW / points.length - 2);
-    let svg = '<svg viewBox="0 0 ' + width + ' ' + height + '" role="img" aria-label="按测点和月份分别统计的超温累计时长，不同测点不合并">';
+    const step = plotW / keys.length;
+    const groupW = Math.min(100, step * 0.78), barW = Math.max(3, groupW / points.length - 2);
+    let svg = '<svg viewBox="0 0 ' + width + ' ' + height + '" role="group" aria-label="' + title + '，不同测点不合并">';
     for (let i = 0; i <= 3; i += 1) {
       const y = top + plotH * i / 3;
       svg += '<line x1="' + left + '" y1="' + y.toFixed(1) + '" x2="' + (width - right) + '" y2="' + y.toFixed(1) + '" class="ot-grid-line"/>';
       svg += '<text x="' + (left - 8) + '" y="' + (y + 3).toFixed(1) + '" text-anchor="end" class="ot-axis">' + esc(compactDuration(max * (1 - i / 3))) + '</text>';
     }
-    matrix.months.forEach((month, monthIndex) => {
-      const groupX = left + step * monthIndex + (step - groupW) / 2;
-      const label = month.slice(0, 4) + '-' + month.slice(5);
+    keys.forEach((key, index) => {
+      const groupX = left + step * index + (step - groupW) / 2;
       points.forEach((item, pointIndex) => {
-        const ms = item.cells[monthIndex].ms;
+        const ms = item.cells[index].ms;
         if (!ms) return;
-        const h = ms / max * plotH;
+        const h = Math.max(ms / max * plotH, 1);
         const x = groupX + pointIndex * (barW + 2);
         const y = top + plotH - h;
-        svg += '<g class="ot-bar-row" data-action="focusMonthPoint" data-id="' + esc(item.point.id) + '" data-month="' + esc(month) + '" role="button" tabindex="0" aria-label="' + esc(item.point.name + '，' + label + '，' + clockDuration(ms)) + '"><title>' + esc(item.point.name + ' · ' + label + '：' + clockDuration(ms)) + '</title>' +
-          '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + Math.max(h, 1).toFixed(1) + '" rx="2" style="fill:' + colorOf(item) + ';opacity:.9"/>' +
+        const label = timelinePoint(item.point) + ' · ' + key + ' · ' + preciseDuration(ms);
+        svg += '<g class="ot-bar-row" data-action="' + drill + '" data-id="' + esc(item.point.id) + '" data-' + period + '="' + esc(key) + '" role="button" tabindex="0" aria-label="' + esc(label) + '"><title>' + esc(label) + '</title>' +
+          '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + h.toFixed(1) + '" rx="2" style="fill:' + colorOf(item) + ';opacity:.9"/>' +
           '</g>';
       });
-      const showYear = monthIndex === 0 || month.slice(5) === '01';
-      svg += '<text x="' + (groupX + groupW / 2).toFixed(1) + '" y="' + (height - bottom + 16) + '" text-anchor="middle" class="ot-axis">' + esc(showYear ? month.slice(2) : month.slice(5) + '月') + '</text>';
+      svg += '<text x="' + (groupX + groupW / 2).toFixed(1) + '" y="' + (height - bottom + 16) + '" text-anchor="middle" class="ot-axis">' + esc(key) + '</text>';
     });
     svg += '</svg>';
-    const legend = '<div class="ot-point-legend">' + points.map(item => '<button type="button" class="ot-legend-item" data-action="focusPoint" data-id="' + esc(item.point.id) + '"><i style="background:' + colorOf(item) + '"></i><span>' + esc(item.point.name) + '<small>' + esc(item.point.unit + '# · ' + item.point.tag + ' · 跨月累计 ' + clockDuration(item.totalMs)) + '</small></span></button>').join('') + '</div>';
-    return '<figure class="ot-chart ot-point-trend"><figcaption>月份 × 测点累计趋势 <small>每月每个测点一根独立柱；同一测点跨月累加，不同测点不合并</small></figcaption>' + svg + legend +
-      (points.length < matrix.items.length ? '<p class="ot-chart-tip">趋势图仅显示累计前 8 个测点；完整点位见上方矩阵。</p>' : '') +
-      (matrix.truncated ? '<p class="ot-chart-tip">仅显示最近 12 个月。</p>' : '') + '</figure>';
+    const legend = '<div class="ot-point-legend">' + points.map(item => '<button type="button" class="ot-legend-item" data-action="focusPoint" data-id="' + esc(item.point.id) + '"><i aria-hidden="true" style="background:' + colorOf(item) + '"></i><span>' + esc(item.point.name) + '<small>' + esc(item.point.unit + '# · ' + item.point.tag + ' · 所示期间累计 ' + preciseDuration(item.totalMs)) + '</small></span></button>').join('') + '</div>';
+    const basis = yearly ? '同一测点先按月再按年累加，不同测点不合并' : '同一测点跨月累加，不同测点不合并';
+    return '<figure class="ot-chart ot-point-trend"><figcaption>' + title + ' <small>' + basis + '；空位无已核定区间，不代表正常</small></figcaption><div class="ot-trend-scroll" role="group" aria-label="超温时长趋势图" tabindex="0">' + svg + '</div>' + legend +
+      (points.length < matrix.items.length ? '<p class="ot-chart-tip">趋势图仅显示累计前 8 个测点；完整点位见下方备查表。</p>' : '') +
+      (matrix.truncated ? '<p class="ot-chart-tip">仅显示最近 ' + (yearly ? '5 个年度' : '12 个月') + '。</p>' : '') + '</figure>';
+  }
+  function renderMonthlyPointTrend(rows) {
+    const matrix = monthPointMatrix(rows, 12);
+    return renderPointTrend(matrix, matrix.months, false);
+  }
+  function renderYearlyPointTrend(rows) {
+    const matrix = yearPointMatrix(rows, 5);
+    return renderPointTrend(matrix, matrix.years, true);
   }
   function renderHeatmap(intervals) {
     if (!(intervals || []).length) return '<figure class="ot-chart"><figcaption>时段分布</figcaption><p class="ot-viz-empty">当前筛选窗口没有已核定的超温区间。</p></figure>';
@@ -486,24 +507,164 @@
     }).join('');
     return '<figure class="ot-chart ot-life-matrix"><figcaption>投产以来 × 超限分档累计 <small>按“机组 + DCS Tag 完全一致”的单个测点归集，跨月跨年持续累加</small></figcaption><div class="ot-matrix-scroll"><table class="ot-matrix"><thead><tr>' + head.map(label => '<th scope="col">' + esc(label) + '</th>').join('') + '</tr></thead><tbody>' + body + '</tbody></table></div><p class="ot-chart-tip">分档依据为每条已核定区间的最高温度相对当时有效限值的超限幅度；重叠时段只计一次并归入最高档，因此四档之和等于投产以来累计。名称或描述相同但 DCS Tag 不同的点位不合并。</p></figure>';
   }
-  function renderChart(rows) {
-    const values = rows.filter(row => row.summary && row.summary.durationMs > 0).sort((a, b) => b.summary.durationMs - a.summary.durationMs).slice(0, 10);
-    if (!values.length) return '<figure class="ot-chart"><figcaption>测点超温排行</figcaption><p class="ot-viz-empty">尚无已结束且核定的超温区间可绘图。</p></figure>';
-    const width = 820, top = 30, rowH = 46, left = 210, barW = 330;
-    const max = Math.max(...values.map(row => row.summary.durationMs), 1);
-    let svg = '<svg viewBox="0 0 ' + width + ' ' + (top + values.length * rowH + 8) + '" role="img" aria-label="各测点已核定超温累计时长排行">';
-    values.forEach((row, i) => {
-      const p = row.point, s = row.summary, y = top + i * rowH;
-      const w = Math.max(2, s.durationMs / max * barW);
-      svg += '<g class="ot-bar-row' + (i === 0 ? ' ot-bar-top' : '') + '" data-action="focusPoint" data-id="' + esc(p.id) + '" role="button" tabindex="0" aria-label="' + esc(p.name + '，' + formatDuration(s.durationMs) + '，' + s.recordCount + ' 条记录') + '"><title>' + esc(p.name + '：' + formatDuration(s.durationMs) + ' · ' + s.recordCount + ' 条 · 峰值 ' + degrees(s.peakC)) + '</title>' +
-        '<text x="0" y="' + (y + 15) + '" class="ot-bar-label">' + esc('#' + (i + 1) + ' ' + String(p.name).slice(0, 14)) + '</text>' +
-        '<text x="0" y="' + (y + 30) + '" class="ot-axis">' + esc(p.unit + '# · ' + p.tag) + '</text>' +
-        '<rect x="' + left + '" y="' + (y + 2) + '" width="' + w.toFixed(1) + '" height="22" rx="5"/>' +
-        '<text x="' + (left + w + 8).toFixed(1) + '" y="' + (y + 18) + '" class="ot-bar-value">' + esc(formatDuration(s.durationMs)) + '</text>' +
-        '<text x="' + (width - 4) + '" y="' + (y + 18) + '" text-anchor="end" class="ot-axis">' + esc(s.recordCount + ' 条 · 峰值 ' + degrees(s.peakC)) + '</text></g>';
+  function renderChart(rows, scope) {
+    const eligible = rows.filter(row => row.summary && row.summary.durationMs > 0);
+    const values = eligible.sort((a, b) => b.summary.durationMs - a.summary.durationMs || timelinePoint(a.point).localeCompare(timelinePoint(b.point), 'zh-CN')).slice(0, 10);
+    if (!values.length) return '<figure class="ot-chart"><figcaption>测点超温时长排行</figcaption><p class="ot-viz-empty">尚无已结束且核定的超温区间可绘图。</p></figure>';
+    const max = values[0].summary.durationMs;
+    const bars = values.map(({ point: p, summary: s }, i) => {
+      const selectedPoint = scope.pointId === p.id;
+      const desc = timelinePoint(p) + ' · ' + preciseDuration(s.durationMs) + ' · ' + s.recordCount + ' 条记录 · 峰值 ' + degrees(s.peakC);
+      return '<li><button type="button" class="ot-rank-row" data-action="focusPoint" data-id="' + esc(p.id) + '" aria-pressed="' + selectedPoint + '" title="' + esc(desc) + '"><span class="ot-rank-key"><strong>' + esc('#' + (i + 1) + ' ' + p.name) + '</strong><small>' + esc(p.unit + '# · ' + p.tag) + '</small></span><span class="ot-rank-value">' + esc(preciseDuration(s.durationMs)) + '</span><span class="ot-rank-track" aria-hidden="true"><i style="width:' + (s.durationMs / max * 100) + '%"></i></span></button></li>';
+    }).join('');
+    return '<figure class="ot-chart ot-rank"><figcaption>测点超温时长排行 <small>显示 ' + values.length + ' / ' + eligible.length + ' 个有核定时长的测点 · 时:分:秒 · 选择测点可查其证据</small></figcaption><ol>' + bars + '</ol></figure>';
+  }
+  function distinctPointOverlaps(lanes) {
+    const events = [];
+    lanes.forEach((lane, index) => {
+      const point = core().pointIdentity(lane.point) || lane.point.id;
+      if (!point) return;
+      lane.intervals.forEach(i => events.push({ at: i.startAt, point, index, delta: 1 }, { at: i.endAt, point, index, delta: -1 }));
     });
-    svg += '</svg>';
-    return '<figure class="ot-chart"><figcaption>测点超温排行 · 前 ' + values.length + ' 项 <small>各点分别去重；点击条形筛选该测点</small></figcaption>' + svg + '</figure>';
+    events.sort((a, b) => a.at - b.at);
+    const active = new Map(), overlaps = [];
+    for (let j = 0; j < events.length;) {
+      const startAt = events[j].at;
+      // Batch boundaries: touching intervals from different points do not overlap.
+      do {
+        const { point, index, delta } = events[j++];
+        if (!active.has(point)) active.set(point, new Set());
+        const indices = active.get(point);
+        if (delta > 0) indices.add(index); else indices.delete(index);
+        if (!indices.size) active.delete(point);
+      } while (j < events.length && events[j].at === startAt);
+      if (active.size < 2 || j === events.length) continue;
+      const endAt = events[j].at;
+      const laneIndices = Array.from(active.values()).flatMap(indices => Array.from(indices)).sort((a, b) => a - b);
+      overlaps.push({ startAt, endAt, pointCount: active.size, laneIndices });
+    }
+    return overlaps;
+  }
+  const intervalDuration = intervals => intervals.reduce((sum, i) => sum + i.endAt - i.startAt, 0);
+  function intervalTimeline(rows, scope = {}) {
+    // Use the confirmed, filtered point summaries, never lifetime totals, options or paged records.
+    const lanes = rows.map(row => ({ point: row.point, configs: row.configs || [], intervals: core().mergeIntervals(row.summary?.intervals, scope) }));
+    const union = core().mergeIntervals(lanes.flatMap(lane => lane.intervals));
+    const overlaps = distinctPointOverlaps(lanes);
+    return { lanes, union, overlaps, scope, from: scope.from ?? union[0]?.startAt, to: scope.to ?? union[union.length - 1]?.endAt,
+      durationMs: intervalDuration(union), overlapDurationMs: intervalDuration(overlaps) };
+  }
+  function currentTimeline(rows) {
+    const model = intervalTimeline(rows.filter(row => !hiddenTimelinePoints.has(row.point.id)), summaryScope);
+    model.availableLanes = rows.length;
+    return model;
+  }
+  const timelineTitle = '核定超温时段';
+  function timelinePoint(p) { return p.unit + '# · ' + p.tag + ' · ' + p.name; }
+  function timelineScope(model) {
+    const f = model.scope;
+    return [f.unit ? f.unit + '# 机组' : '全厂', systemLabel(f.sys) || '全部受热面', f.pointId ? '测点 ' + f.pointId : '全部测点', f.q && '关键词 ' + f.q, f.tubeCode && '管段历史映射 ' + f.tubeCode,
+      model.availableLanes > model.lanes.length && '对照 ' + model.lanes.length + '/' + model.availableLanes + ' 个测点',
+      '北京时间 ' + (f.from == null ? '不限起点' : time(f.from)) + ' 至 ' + (f.to == null ? '不限终点' : time(f.to))].filter(Boolean).join(' · ');
+  }
+  const overlapLabel = '多测点重叠（≥2 点）', unionLabel = '所选测点时间并集';
+  function timelineTracks(model) {
+    return [{ key: 'overlap', label: overlapLabel, intervals: model.overlaps, empty: '无核定重叠' },
+      { key: 'union', label: unionLabel, intervals: model.union, empty: '无已核定区间' },
+      ...model.lanes.map((lane, index) => ({ key: String(index), label: timelinePoint(lane.point), intervals: lane.intervals, empty: '无已核定区间' }))];
+  }
+  function timelineEntries(model) {
+    return timelineTracks(model).flatMap(track => track.intervals.length ? track.intervals.map((i, index) => ({ key: track.key, index, cells: [track.label, time(i.startAt), time(i.endAt), preciseDuration(i.endAt - i.startAt), i.pointCount ?? (track.key === 'union' ? '不适用' : 1)] })) : [{ cells: [track.label, track.empty, '—', '—', '—'] }]);
+  }
+  const timelineColumns = ['时段轨道', '开始（北京时间）', '结束（北京时间）', '核定时长（时:分:秒）', '同时覆盖的不同测点数'];
+  function timeMarkAttrs(lane, index) {
+    return 'data-action="timelineDetail" data-lane="' + lane + '" data-index="' + index + '" aria-controls="ot-time-detail" aria-pressed="false"';
+  }
+  function renderTimeline(model) {
+    const intro = '<figcaption>' + timelineTitle + '<small>' + esc(timelineScope(model)) + '</small></figcaption>';
+    const hint = '<p class="ot-help">各轨道共用北京时间轴。空白表示无已核定区间，不表示运行正常；时点观察和未结束记录均不推算时长。</p>';
+    if (!model.union.length) return '<figure class="ot-chart">' + intro + hint + '<p class="ot-viz-empty">' + (model.lanes.length ? '所选测点无已核定区间。' : '未选择对照测点。') + '</p></figure>';
+    const span = model.to - model.from;
+    const rows = timelineTracks(model).map(track => {
+      const bars = track.intervals.map((i, index) => {
+        const left = (i.startAt - model.from) / span * 100, width = (i.endAt - i.startAt) / span * 100;
+        const label = track.label + (i.pointCount ? ' · ' + i.pointCount + ' 个不同测点' : '');
+        const desc = label + '：' + time(i.startAt) + ' 至 ' + time(i.endAt) + '，时长 ' + preciseDuration(i.endAt - i.startAt);
+        return '<button type="button" class="ot-time-bar" ' + timeMarkAttrs(track.key, index) + ' style="left:' + left + '%;width:' + width + '%" aria-label="' + esc(desc) + '" title="' + esc(desc) + '">' + (i.pointCount ? '<span aria-hidden="true">' + i.pointCount + '</span>' : '') + '</button>';
+      }).join('');
+      const tone = track.key === 'union' ? ' ot-time-union' : track.key === 'overlap' ? ' ot-time-overlap' : '';
+      return '<div class="ot-time-row' + tone + '"><strong>' + esc(track.label) + '</strong><div class="ot-time-track">' + (bars || esc(track.empty)) + '</div></div>';
+    }).join('');
+    const axis = '<div class="ot-time-row ot-time-axis-row"><strong>北京时间</strong><div class="ot-time-axis"><span>' + esc(time(model.from)) + '</span><span>' + esc(time(model.to)) + '</span></div></div>';
+    const tableRows = timelineEntries(model).map(({ key, index, cells }) => '<tr>' + cells.map(text => '<td>' + esc(text) + '</td>').join('') + '<td>' + (key == null ? '—' : '<button type="button" class="btn" ' + timeMarkAttrs(key, index) + ' aria-label="' + esc('核对 ' + cells[0] + ' · ' + cells[1]) + '">核对</button>') + '</td></tr>');
+    return '<figure class="ot-chart ot-timeline">' + intro + hint + '<div class="ot-time-plot" role="group" aria-label="核定超温时段对照" tabindex="0">' + axis + rows + '</div>' +
+      '<p class="ot-help"><strong>重叠 ' + esc(preciseDuration(model.overlapDurationMs)) + '</strong>（≥2 个不同测点；条内数字为点数） · <strong>并集 ' + esc(preciseDuration(model.durationMs)) + '</strong>（任一测点覆盖）。时长单位为时:分:秒，均不重复计时，仅代表核定证据。</p>' +
+      '<div id="ot-time-detail" class="ot-time-detail" role="region" aria-label="时段详情" tabindex="-1">选择时段查看详情；短时段也可从下方明细中核对。</div><details><summary>查看精确时段明细</summary>' + table(timelineColumns.concat(['详情']), tableRows) + '</details>' + (typeof window.addOperationalVizToReport === 'function' ? action('将时段视图加入报告', 'timelineReport') : '') + '</figure>';
+  }
+  function renderSelectedInterval(label, i, source, duration = i.endAt - i.startAt) {
+    const panel = S.root.querySelector('#ot-time-detail');
+    panel.innerHTML = '<strong>' + esc(label) + '</strong><p>北京时间 ' + esc(time(i.startAt)) + ' 至 ' + esc(time(i.endAt)) + ' · 本段内核定时长 ' + esc(preciseDuration(duration)) + '</p>' + source;
+    panel.focus();
+    return panel;
+  }
+  function showPointInterval(lane, i, parent) {
+    const duration = intervalDuration(core().mergeIntervals(lane.intervals, { from: i.startAt, to: i.endAt }));
+    const back = parent ? '<button type="button" class="btn btn-secondary" data-action="timelineDetail" data-lane="' + parent.key + '" data-index="' + parent.index + '">返回轨道详情</button>' : '';
+    const panel = renderSelectedInterval(timelinePoint(lane.point), i, '<p>来源：人工登记的已结束核定区间，按测点合并。单个时段可能对应多条记录。</p>' + back + '<div class="ot-time-sources">' + action('核对原始记录', 'timelineSources') + '</div>', duration);
+    timelineSelection = { model: timeline, lane, interval: i, panel, cursor: '', busy: false };
+  }
+  function showTimelineDetail(button) {
+    const key = button.dataset.lane, index = Number(button.dataset.index);
+    const lane = timeline.lanes[key], i = (key === 'union' ? timeline.union : key === 'overlap' ? timeline.overlaps : lane?.intervals)?.[index];
+    if (!i) return;
+    S.root.querySelectorAll('[data-action="timelineDetail"]').forEach(mark => mark.setAttribute('aria-pressed', String(mark.dataset.lane === key && Number(mark.dataset.index) === index)));
+    if (lane) { showPointInterval(lane, i); return; }
+    const participants = i.laneIndices || timeline.lanes.flatMap((item, n) => item.intervals.some(span => span.startAt < i.endAt && span.endAt > i.startAt) ? [n] : []);
+    const label = key === 'overlap' ? overlapLabel + ' · ' + i.pointCount + ' 个不同测点' : unionLabel;
+    const hint = key === 'overlap' ? '以下测点在本段均有核定区间覆盖。' : '以下测点覆盖本并集的部分或全部时间，不代表全程同时超温。';
+    const panel = renderSelectedInterval(label, i, '<p>' + hint + ' 选择测点核对本段原始记录。</p><div class="ot-actions">' + participants.map(n => action(timelinePoint(timeline.lanes[n].point), 'timelineParticipant', n)).join('') + '</div>');
+    timelineSelection = { model: timeline, interval: i, panel, participants, key, index };
+  }
+  async function loadTimelineSources() {
+    const selection = timelineSelection;
+    if (!selection?.lane || selection.busy) return;
+    const { lane, interval, model } = selection, box = selection.panel.querySelector('.ot-time-sources');
+    selection.busy = true;
+    const control = box.querySelector('button');
+    control.disabled = true;
+    try {
+      const page = await request('/records' + query({ pointId: lane.point.id, sys: model.scope.sys, from: interval.startAt, to: interval.endAt, cursor: selection.cursor, limit: PAGE_SIZE }));
+      if (selection !== timelineSelection) return;
+      if (!Array.isArray(page.items) || !Array.isArray(page.configs)) throw fail('记录明细响应不完整');
+      // Match the historical tube association, not merely the point's current mapping.
+      const allowed = new Set(lane.configs.map(c => c.id));
+      const matching = page.items.filter(r => r.pointId === lane.point.id && allowed.has(r.configId) && core().summarize([r], page.configs, { from: interval.startAt, to: interval.endAt }).durationMs > 0);
+      control.remove();
+      const configsById = new Map(page.configs.map(c => [c.id, c]));
+      matching.forEach(r => {
+        const config = configsById.get(r.configId);
+        box.insertAdjacentHTML('beforeend', '<p><strong>' + esc(r.id) + '</strong> · ' + esc(time(r.startAt)) + ' 至 ' + esc(time(r.endAt)) + ' · ' + esc(degrees(r.temperatureC)) + '<br>当时有效限值：' + esc(degrees(config.limitC)) + '（版本 ' + esc(config.revision) + ' · ' + esc(config.limitBasis) + '）<br>核定依据：' + esc(r.note) + '</p>');
+      });
+      selection.found = (selection.found || 0) + matching.length;
+      selection.cursor = page.nextCursor || '';
+      box.insertAdjacentHTML('beforeend', selection.cursor ? action('继续核对下一页', 'timelineSources') : '<p>' + (selection.found ? '已核对完毕，共 ' + count(selection.found) + ' 条原始记录。' : '当前没有匹配的原始记录；若记录已更正，请刷新共享数据。') + '</p>');
+    } catch (e) {
+      if (selection === timelineSelection) { control.disabled = false; control.textContent = e.message + ' · 重试核对'; }
+    } finally { selection.busy = false; }
+  }
+  const ANALYSIS_VIEWS = { overview: '时长排行与时段', month: '月度趋势', year: '年度趋势', distribution: '时段分布' };
+  function renderAnalysisView(data) {
+    timeline = null; timelineSelection = null;
+    const rows = data.byPoint, s = data.summary;
+    if (analysisView === 'month') return '<section class="ot-panel ot-viz-card">' + renderMonthlyPointTrend(rows) + '</section>';
+    if (analysisView === 'year') return '<section class="ot-panel ot-viz-card">' + renderYearlyPointTrend(rows) + '</section>';
+    if (analysisView === 'distribution') return '<section class="ot-panel ot-viz-card">' + renderHeatmap(s.intervals) + '</section>';
+    timeline = currentTimeline(rows);
+    const pointPicker = '<details><summary>选择对照测点</summary><div class="ot-time-picker">' + rows.map(row => '<label class="ot-check"><input type="checkbox" data-time-point="' + esc(row.point.id) + '"' + checked(!hiddenTimelinePoints.has(row.point.id)) + '>' + esc(timelinePoint(row.point)) + '</label>').join('') + '</div></details>';
+    return '<div class="ot-viz-grid"><section class="ot-panel ot-viz-card">' + renderChart(rows, summaryScope) + '</section><section class="ot-panel ot-viz-card"><div id="ot-time-view">' + renderTimeline(timeline) + '</div>' + pointPicker + '</section></div>';
+  }
+  function backupSection(label, key, content) {
+    return '<details class="ot-backup" data-backup="' + key + '"><summary>' + label + '</summary>' + content + '</details>';
   }
   function renderAnalysis() {
     if (!S.summary) return empty(S.error ? '共享累计尚未读取成功' : '尚未读取共享累计');
@@ -517,7 +678,9 @@
     const beforeStart = lifetimeRows.reduce((sum, item) => sum + (item.lifetime.beforeStartRecordCount || 0), 0);
     const maxPointText = !s.recordCount ? '无有效登记' : !hasLimits ? '限值未配' : maxPointMs ? formatDuration(maxPointMs) : '无有效登记';
     const cards = [['超温点位', count(evidenceRows.length), '每个测点单独累计；同一测点不同时间都相加'], ['单点最长年累计', maxPointText, '取各测点单个年度的合计最大值，不合并不同测点'], ['单点投产以来最长', maxLifetimeMs ? formatDuration(maxLifetimeMs) : '无有效登记', '按精确点位分别累计，不同测点不相加'], ['涉及月份', count(monthly.months.length), '跨 ' + count(annual.years.length) + ' 个年度；按测点出现超温的自然月统计'], ['有效人工记录', count(s.recordCount), '时点 ' + count(s.observationCount) + ' / 区间 ' + count(s.intervalRecordCount) + ' · 未结束 ' + count(s.openCount)], ['窗口内确定峰值', degrees(s.peakC), s.peakIncludesObservations ? '含人工时点观察，不据此推算时长' : '完整覆盖记录提供的峰值'], ['最大确定超限', degrees(s.maxExcessC), '使用各记录生效时的有据限值']];
-    let html = '<div class="ot-stats">' + cards.map(([label, value, help]) => '<article class="ot-stat ot-panel"><h3>' + esc(label) + '</h3><strong>' + esc(value) + '</strong><small>' + esc(help) + '</small></article>').join('') + '</div>';
+    const switches = Object.entries(ANALYSIS_VIEWS).map(([key, label]) => '<button type="button" class="btn btn-secondary" data-action="analysisView" data-id="' + key + '" aria-controls="ot-analysis-view" aria-pressed="' + (analysisView === key) + '">' + label + '</button>').join('');
+    let html = rows.length ? '<div class="ot-view-switch" role="group" aria-label="累计图表视图">' + switches + '</div><div id="ot-analysis-view">' + renderAnalysisView(data) + '</div>' : '';
+    html += '<div class="ot-stats">' + cards.map(([label, value, help]) => '<article class="ot-stat ot-panel"><h3>' + esc(label) + '</h3><strong>' + esc(value) + '</strong><small>' + esc(help) + '</small></article>').join('') + '</div>';
     if (s.partialPeak || s.partial || s.peakFromClippedInterval || finite(s.estimatedPeakC)) html += '<div class="ot-caution">部分区间被筛选边界裁剪。原完整区间峰值参考：' + esc(degrees(s.estimatedPeakC)) + '；它不是本窗口确定峰值，不用于声称窗口最大超限。</div>';
     const activePoints = rows.filter(row => row.summary && row.summary.recordCount > 0).length;
     html += '<p class="ot-help">测点 ' + rows.length + ' 个 · 有超温证据 ' + count(activePoints) + ' 个 · 待确认映射 ' + rows.filter(row => { const c = core().resolveConfig(row.configs || [], row.point.id, now()); return !c || !c.mappingConfirmed; }).length + ' 个 · 最新记录 ' + esc(time(s.latestAt)) + '。手工登记未覆盖的时间不能解释为未超温。</p>';
@@ -525,17 +688,13 @@
     if (s.excludedIntervalCount) html += '<p class="ot-warning">有 ' + esc(s.excludedIntervalCount) + ' 条区间未纳入累计，请检查核定状态和版本依据。</p>';
     if (!rows.length) return html + empty('当前筛选条件下没有已登记测点或关联记录', '新增测点', 'newPoint');
     html += '<p class="ot-help">累计口径：测点身份以“机组 + DCS Tag”完全一致为准；同一测点的不同时间区间先按时间并集累加，形成月度合计；同一测点的各月合计再按年度累加，投产以来累计再跨年度持续累加且不受上方时间筛选限制。不同测点即使名称或描述相同也独立统计，不合并。</p>';
-    html += '<section class="ot-panel ot-viz-card ot-matrix-card">' + renderYearPointMatrix(rows) + '</section>';
-    html += '<section class="ot-panel ot-viz-card ot-matrix-card">' + renderMonthPointMatrix(rows) + '</section>';
-    html += '<p class="ot-help">规范口径：DL/T 654-2022《火电机组寿命评估技术导则》和 GB/T 30580-2022《电站锅炉主要承压部件寿命评估技术导则》采用线性损伤累积、Larson-Miller 参数等专业方法评定寿命，需材料、金属壁温、应力与运行小时等输入。下方超限幅度分档是筛查模板，不是规范强制阈值，也不能折算成寿命损耗或剩余寿命。</p>';
-    html += '<section class="ot-panel ot-viz-card ot-matrix-card">' + renderLifetimeMatrix(rows) + '</section>';
-    if (missingCommission) html += '<p class="ot-caution">' + count(missingCommission) + ' 个测点未登记投产日期，投产以来累计暂从各自最早登记记录起算，是偏小的下限值；补填投产日期后需按新起点复核。</p>';
-    if (beforeStart) html += '<p class="ot-warning">有 ' + count(beforeStart) + ' 条记录早于投产以来累计的起算日期，已整条排除；请核对投产日期或记录日期。</p>';
-    html += '<div class="ot-viz-grid"><section class="ot-panel ot-viz-card">' + renderMonthlyPointTrend(rows) + '</section><section class="ot-panel ot-viz-card">' + renderHeatmap(s.intervals) + '</section></div>';
-    html += '<section class="ot-panel">' + renderChart(rows.slice()) + '</section>';
+    let lifetime = '<p class="ot-help">规范口径：DL/T 654-2022《火电机组寿命评估技术导则》和 GB/T 30580-2022《电站锅炉主要承压部件寿命评估技术导则》采用线性损伤累积、Larson-Miller 参数等专业方法评定寿命，需材料、金属壁温、应力与运行小时等输入。下方超限幅度分档是筛查模板，不是规范强制阈值，也不能折算成寿命损耗或剩余寿命。</p>' + renderLifetimeMatrix(rows);
+    if (missingCommission) lifetime += '<p class="ot-caution">' + count(missingCommission) + ' 个测点未登记投产日期，投产以来累计暂从各自最早登记记录起算，是偏小的下限值；补填投产日期后需按新起点复核。</p>';
+    if (beforeStart) lifetime += '<p class="ot-warning">有 ' + count(beforeStart) + ' 条记录早于投产以来累计的起算日期，已整条排除；请核对投产日期或记录日期。</p>';
+    html += '<section class="ot-backups" aria-label="精确累计备查"><h3>精确数据与测点备查</h3>' + backupSection('月份 × 测点累计', 'month', renderMonthPointMatrix(rows)) + backupSection('年度 × 测点累计', 'year', renderYearPointMatrix(rows)) + backupSection('投产以来 × 超限分档累计', 'lifetime', lifetime);
     const pageRows = rows.slice(S.page * PAGE_SIZE, (S.page + 1) * PAGE_SIZE);
-    html += table(['测点', '证据状态', '窗口内累计', '投产以来累计', '最长连续', '确定峰值 / 超限', '记录 / 未结束', '最近记录', '操作'], pageRows.map(row => { const p = row.point, sum = row.summary || {}, life = row.lifetime || null; const limitKnown = (row.configs || []).some(c => finite(c.limitC) && String(c.limitBasis || '').trim()); return '<tr><td>' + pointCell(p) + '</td><td>' + pointState(p, sum, row.configs) + '</td><td>' + esc(!sum.recordCount ? '无有效登记' : !limitKnown ? '限值未配，不可判定' : formatDuration(sum.durationMs)) + '</td><td>' + (life && life.recordCount ? esc(clockDuration(life.durationMs)) + '<small>' + esc(lifetimeBasisText(life)) + '</small>' : '—') + '</td><td>' + esc(!sum.recordCount || !limitKnown ? '—' : formatDuration(sum.longestMs)) + '</td><td>' + esc(degrees(sum.peakC)) + '<small>超限 ' + esc(degrees(sum.maxExcessC)) + '</small>' + (sum.partialPeak ? badge('有裁剪区间', 'warn') : '') + '</td><td>' + count(sum.recordCount) + ' / ' + count(sum.openCount) + '</td><td>' + esc(time(sum.latestAt)) + '</td><td>' + pointButtons(p) + '</td></tr>'; }));
-    return html + pager(rows.length, (S.page + 1) * PAGE_SIZE < rows.length);
+    const pointsTable = table(['测点', '证据状态', '窗口内累计', '投产以来累计', '最长连续', '确定峰值 / 超限', '记录 / 未结束', '最近记录', '操作'], pageRows.map(row => { const p = row.point, sum = row.summary || {}, life = row.lifetime || null; const limitKnown = (row.configs || []).some(c => finite(c.limitC) && String(c.limitBasis || '').trim()); return '<tr><td>' + pointCell(p) + '</td><td>' + pointState(p, sum, row.configs) + '</td><td>' + esc(!sum.recordCount ? '无有效登记' : !limitKnown ? '限值未配，不可判定' : formatDuration(sum.durationMs)) + '</td><td>' + (life && life.recordCount ? esc(clockDuration(life.durationMs)) + '<small>' + esc(lifetimeBasisText(life)) + '</small>' : '—') + '</td><td>' + esc(!sum.recordCount || !limitKnown ? '—' : formatDuration(sum.longestMs)) + '</td><td>' + esc(degrees(sum.peakC)) + '<small>超限 ' + esc(degrees(sum.maxExcessC)) + '</small>' + (sum.partialPeak ? badge('有裁剪区间', 'warn') : '') + '</td><td>' + count(sum.recordCount) + ' / ' + count(sum.openCount) + '</td><td>' + esc(time(sum.latestAt)) + '</td><td>' + pointButtons(p) + '</td></tr>'; }));
+    return html + backupSection('测点明细与管理', 'points', pointsTable + pager(rows.length, (S.page + 1) * PAGE_SIZE < rows.length)) + '</section>';
   }
   function renderPoints() {
     if (!S.list || !S.list.items.length) return empty(S.error ? '共享测点尚未读取成功' : '当前筛选条件下没有测点', '新增测点 / 批量建点', 'newPoint');
@@ -545,7 +704,14 @@
     if (!S.list || !S.list.items.length) return empty(S.error ? '共享记录尚未读取成功' : '当前筛选条件下没有温度记录', '登记真实温度', 'newRecord');
     return '<p class="ot-help">包含作废记录以保留痕迹；作废记录不参与累计。当前页不是全部数据，使用分页查看。</p>' + table(['测点 / 类型', '时点或区间（北京时间）', '温度 / 版本限值', '核定状态', '依据 / 备注', '修订 / 操作'], S.list.items.map(r => { const p = S.points.get(r.pointId), c = S.configs.get(r.configId); return '<tr' + (r.status === 'void' ? ' class="ot-void-row"' : '') + '><td>' + (p ? pointCell(p) : esc(r.pointId)) + '<small>' + (r.kind === 'observation' ? '时点观察 · 不累计' : '人工超温区间') + '</small></td><td>' + esc(time(r.startAt)) + (r.kind === 'interval' ? '<small>至 ' + (r.endAt == null ? '未结束（不累计）' : esc(time(r.endAt))) + '</small>' : '') + '</td><td>' + esc(degrees(r.temperatureC)) + '<small>限值 ' + esc(degrees(c && c.limitC)) + ' / v' + esc(c ? c.revision : '?') + '</small></td><td>' + (r.status === 'void' ? badge('已作废', 'warn') : r.kind === 'observation' ? badge('观察 · 不累计') : r.endAt == null ? badge('未结束 · 不累计', 'warn') : r.verified ? badge('人工核定', 'danger') : badge('未核定 · 不累计', 'warn')) + '</td><td class="ot-note-cell">' + esc(r.note || '—') + '</td><td>r' + esc(r.revision) + '<div class="ot-row-actions">' + (r.status !== 'void' ? action('更正', 'editRecord', r.id) + action('作废', 'void', r.id) : '') + action('历史', 'historyRecord', r.id) + '</div></td></tr>'; })) + pager(S.total, S.next);
   }
-  function renderContent() { if (S.root) S.root.querySelector('#ot-content').innerHTML = !core() ? empty('等待核心校验模块') : S.tab === 'analysis' ? renderAnalysis() : S.tab === 'points' ? renderPoints() : renderRecords(); }
+  function renderContent() {
+    timeline = null; timelineSelection = null;
+    if (!S.root) return;
+    const content = S.root.querySelector('#ot-content');
+    const expanded = new Set(Array.from(content.querySelectorAll('details[data-backup][open]'), el => el.dataset.backup));
+    content.innerHTML = !core() ? empty('等待核心校验模块') : S.tab === 'analysis' ? renderAnalysis() : S.tab === 'points' ? renderPoints() : renderRecords();
+    content.querySelectorAll('details[data-backup]').forEach(el => { el.open = expanded.has(el.dataset.backup); });
+  }
   function blankRegion(sys, comp) { const r = {}; REGION_KEYS.forEach(k => { r[k] = null; }); r.sys = sys || ''; r.comp = comp || ''; return r; }
   function openDraft(type, entity) {
     if (!core()) { renderSync(); return; }
@@ -960,6 +1126,13 @@
   }
   function onInput(event) { if (event.target.tagName === 'SELECT' || event.target.type === 'checkbox') return; captureInput(event.target, false); }
   function onChange(event) {
+    const pointId = event.target.dataset?.timePoint;
+    if (pointId && timeline) {
+      if (event.target.checked) hiddenTimelinePoints.delete(pointId); else hiddenTimelinePoints.add(pointId);
+      timelineSelection = null; timeline = currentTimeline(S.summary.byPoint);
+      S.root.querySelector('#ot-time-view').innerHTML = renderTimeline(timeline);
+      return;
+    }
     if (event.target.id === 'ot-import-file') {
       const file = event.target.files && event.target.files[0];
       if (file) loadImportFile(file);
@@ -1105,6 +1278,17 @@
       if (name === 'refresh') { if (!core()) { renderSync(); return; } renderFilters(); await refresh({ force: true }); }
       else if (name === 'tab') selectTab(id);
       else if (name === 'unit') { S.filters.unit = id; S.filters.pointId = ''; resetPage(); renderFilters(); await refresh(); }
+      else if (name === 'analysisView' && S.tab === 'analysis' && !S.busy && Object.hasOwn(ANALYSIS_VIEWS, id) && id !== analysisView) {
+        analysisView = id;
+        S.root.querySelectorAll('[data-action="analysisView"]').forEach(mark => mark.setAttribute('aria-pressed', String(mark.dataset.id === id)));
+        S.root.querySelector('#ot-analysis-view').innerHTML = renderAnalysisView(S.summary);
+      }
+      else if (name === 'timelineDetail' && timeline && !S.busy) showTimelineDetail(button);
+      else if (name === 'timelineParticipant' && timeline && !S.busy && timelineSelection?.participants?.includes(Number(id))) showPointInterval(timeline.lanes[id], timelineSelection.interval, timelineSelection);
+      else if (name === 'timelineSources' && timeline && !S.busy) await loadTimelineSources();
+      else if (name === 'timelineReport' && timeline && !S.busy && typeof window.addOperationalVizToReport === 'function') {
+        await window.addOperationalVizToReport({ title: timelineTitle, scope: timelineScope(timeline) + ' · 多测点重叠 ' + preciseDuration(timeline.overlapDurationMs) + ' · 任一测点覆盖的时间并集 ' + preciseDuration(timeline.durationMs), unit: '时:分:秒', columns: timelineColumns.slice(), rows: timelineEntries(timeline).map(entry => entry.cells) });
+      }
       else if (name === 'focusPoint') { if (!id) return; S.filters.pointId = id; resetPage(); renderFilters(); await refresh(); }
       else if (name === 'focusMonthPoint') {
         const month = button.dataset.month;
@@ -1162,7 +1346,7 @@
     else { S.error = '页面切换入口尚未接入，请从导航进入“超温分析”'; renderSync(); }
     if (active()) refresh();
   }
-  window.BTOvertemperature = { init, refresh, request, openForTube, formatDuration, monthPointMatrix, yearPointMatrix, lifetimeMatrix };
+  window.BTOvertemperature = { init, refresh, request, openForTube, formatDuration, intervalTimeline, monthPointMatrix, yearPointMatrix, lifetimeMatrix };
   function start() {
     init();
     // The bundle entry point refreshes after evidence wiring finishes. Static

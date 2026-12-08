@@ -22,7 +22,7 @@ assert.match(html, /exportLLMReportXLSX\(\)/);
 
 assert.match(js, /getMaterialLibrary\(\)/);
 assert.match(js, /getGeneratedTubeLedgerRows\(normalized\)/);
-assert.match(js, /buildMaintenanceOverdueRows\(year, boiler\)/);
+assert.match(js, /buildMaintenanceOverdueRows\(year, boiler, maintenanceEvidenceOptions\(\)\)/);
 assert.match(js, /buildMaintenanceOutagePlan\(year, boiler\)/);
 assert.match(js, /XLSX\.writeFile\(workbook/);
 assert.match(js, /\^\[=\+\\-@\]/, 'spreadsheet formula injection guard must be present');

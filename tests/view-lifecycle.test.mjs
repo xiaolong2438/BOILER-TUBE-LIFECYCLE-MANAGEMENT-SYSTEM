@@ -20,9 +20,9 @@ assert.ok(lifecycleStart >= 0 && lifecycleEnd > lifecycleStart);
 const lifecycleSource = app.slice(lifecycleStart, lifecycleEnd);
 const initSource = app.slice(app.indexOf('// ========== INIT =========='));
 const viewIds = ['dashboard', 'generator', 'components', 'headers', 'inventory', 'datamgr', 'drawings', 'maintenance-plan', 'tube-analysis', 'overtemperature', 'maintainlog', 'diagram'];
-const renderNames = ['animateCounters', 'buildBarChart', 'renderDashboardWarnings', 'syncDashboardSnapshot', 'runLLMVisualAnalysis', 'populateCodeGeneratorOptions', 'genCode', 'renderComponent', 'renderHeaders', 'renderMatrix', 'renderDataManagerTables', 'renderDesignDrawings', 'renderMaintenancePlan', 'updateLifecycleDropdown', 'populateAIThicknessTargets', 'loadLifecycle'];
+const renderNames = ['animateCounters', 'renderDashboardWarnings', 'syncDashboardSnapshot', 'runLLMVisualAnalysis', 'populateCodeGeneratorOptions', 'genCode', 'renderComponent', 'renderHeaders', 'renderMatrix', 'renderDataManagerTables', 'renderDesignDrawings', 'renderMaintenancePlan', 'updateLifecycleDropdown', 'populateAIThicknessTargets', 'loadLifecycle'];
 const rendersFor = {
-  dashboard: ['animateCounters', 'buildBarChart', 'renderDashboardWarnings', 'syncDashboardSnapshot', 'runLLMVisualAnalysis'],
+  dashboard: ['animateCounters', 'renderDashboardWarnings', 'syncDashboardSnapshot', 'runLLMVisualAnalysis'],
   generator: ['populateCodeGeneratorOptions', 'genCode'], components: ['renderComponent'], headers: ['renderHeaders'],
   inventory: ['renderMatrix'], datamgr: ['renderDataManagerTables'], drawings: ['renderDesignDrawings'],
   'maintenance-plan': ['renderMaintenancePlan'], 'tube-analysis': ['updateLifecycleDropdown', 'populateAIThicknessTargets']
@@ -189,7 +189,11 @@ function prepareCloud(h) {
   h.ctx.showToast = (...args) => h.calls.push(['toast', ...args]);
   h.ctx.syncDesignDrawingsFromCloud = () => Promise.resolve();
   h.ctx.designDrawings = [];
-  vm.runInContext("const LOCAL_DB_AT_KEY = 'boiler_user_db_local_at'; const DB_BACKUP_KEY = 'boiler_user_db_backup'; const MATERIAL_BACKUP_KEY = 'boiler_material_library_backup'; const DESIGN_DRAWINGS_KEY = 'boiler_design_drawings'; const DESIGN_DRAWINGS_META_KEY = 'boiler_design_drawings_meta'; const cloudRevisions = new Map();\n" + ['safeParseJson', 'parseCloudTime', 'bootstrapCloudStorage'].map(functionSource).join('\n'), h.ctx);
+  vm.runInContext("const LOCAL_DB_AT_KEY = 'boiler_user_db_local_at'; const DB_BACKUP_KEY = 'boiler_user_db_backup'; const MATERIAL_BACKUP_KEY = 'boiler_material_library_backup'; const DESIGN_DRAWINGS_KEY = 'boiler_design_drawings'; const DESIGN_DRAWINGS_META_KEY = 'boiler_design_drawings_meta'; const cloudRevisions = new Map(); const cloudBaselines = new Map(); const cloudMergeConflicts = new Map(); const CLOUD_CONFLICT_KEYS = new Set(['boiler_user_db','boiler_material_library','boiler_design_drawings_meta']);\n" + ['safeParseJson', 'parseCloudTime', 'bootstrapCloudStorage',
+    'cloudValuesEqual', 'validCloudValue', 'readCloudBaseline', 'rememberCloudBaseline', 'mergeCloudSnapshots',
+    'recordCloudMergeConflict', 'readCurrentCloudSnapshot', 'cloudEventKey', 'cloudEventContentKey', 'cloudReplacementKey', 'materialKey'].map(functionSource).join('\n'), h.ctx);
+  h.ctx.rememberCloudBaseline('boiler_user_db', h.ctx.userDB, 'prior-v1');
+  h.ctx.rememberCloudBaseline('boiler_material_library', [{ material: 'T91' }], 'prior-v1');
   return (db = h.ctx.userDB, materials = [{ material: 'T91' }]) => {
     pending.get('boiler_user_db')({ found: true, value: db, updatedAt: '2026-11-05T00:00:00Z' });
     pending.get('boiler_material_library')({ found: true, value: materials });
@@ -296,6 +300,7 @@ await check('assistant readiness after leaving dashboard defers analysis until d
     isReady: () => false,
     onReady(group, fn) { assert.equal(group, 'assistant'); subscriptions++; ready = fn; }
   };
+  h.ctx.dashboardUnit = '2';
   h.ctx.collectAssistantSnapshot = () => { snapshots++; return { events: [] }; };
   vm.runInContext('let pendingLLMVizRerun = false; let lastLLMVisualInsights = [];\n' + functionSource('runLLMVisualAnalysis'), h.ctx);
   h.ctx.initNav(); h.ctx.runLLMVisualAnalysis();
@@ -303,7 +308,7 @@ await check('assistant readiness after leaving dashboard defers analysis until d
   const placeholder = h.elements.get('llm-viz-view').innerHTML;
   h.ctx.switchView('datamgr');
   h.ctx.window.BTAssistantAnalysis = {
-    parseAnalysis: () => ({}), runAnalysis() { analyses++; return { ok: false }; }
+    parseAnalysis: () => ({}), runAnalysis(spec) { assert.equal(spec.filters.unit, '2'); analyses++; return { ok: false }; }
   };
   await Promise.resolve().then(ready);
   assert.equal(analyses, 0); assert.equal(snapshots, 0);

@@ -121,10 +121,10 @@ const checks = [
     assert.ok(html.includes('const DB_BACKUP_KEY'), "必须提供本机数据库备份键");
     assert.ok(html.includes('function parseCloudTime'), "必须能解析云端的 updated_at");
     const boot = html.slice(html.indexOf('async function bootstrapCloudStorage'), html.indexOf('async function loadAuthSession'));
-    assert.ok(boot.includes('localAt > remoteAt + 2000'), "本机更新时应保留本机版本");
+    assert.ok(boot.includes('mergeCloudSnapshots('), "启动同步应以共同基线合并而非本机时钟覆盖");
     assert.ok(boot.includes('DB_BACKUP_KEY'), "云端更新时应先备份本机数据");
-    assert.ok(boot.includes('本机数据比云端新'), "需要提示本机更新被保留");
-    assert.ok(boot.includes('云端数据比本机新'), "需要提示已载入云端版本并备份");
+    assert.ok(boot.includes('recordCloudMergeConflict('), "同字段分歧应停止覆盖并保留双方");
+    assert.ok(boot.includes('本机原数据已备份'), "合并前的本机副本应保留");
     assert.ok(html.includes("localStorage.setItem(LOCAL_DB_AT_KEY"), "saveDB 必须刷新本机写入时间");
   }],
   ["top bar keeps the application title instead of repeating the active view", () => {

@@ -33,6 +33,31 @@ window.runPredictionTests = async function () {
     }
     for(const value of [null,undefined,'',NaN]) assert(assessReplacementWarning(value,info).level==='unknown','invalid reading warning');
   });
+  await test('negated and uncertain defect text cannot inflate confirmed composite risk',()=>{
+    events([7.5,7.4,7.3],{desc:'未发现裂纹和蠕变；组织正常'});
+    let d=model();
+    assert(d.compositeSignals.riskAdditions===0,'negative observations treated as defects');
+    userDB.events.push({code,date:'2025-01-01',type:'金相分析',desc:'疑似裂纹，待复检确认',sourceId:'synthetic-pending'});
+    invalidateTubeDataCache();
+    d=model();
+    assert(d.compositeSignals.riskAdditions===0,'uncertain finding became confirmed');
+    assert(d.composite.report.includes('待核实'),'uncertainty missing from report');
+  });
+  await test('exact observation days survive same-month fitting and same-day minimum stays traceable',()=>{
+    userDB.events=[
+      {code,date:'2026-01-01',type:'测厚',thickness:'7.5',spec:'Φ63.5×7.5',material:'SA-210C',pipeType:'straight'},
+      {code,date:'2026-01-02',type:'测厚',thickness:'7.4'},
+      {code,date:'2026-01-02',type:'测厚',thickness:'7.3'},
+      {code,date:'2026-01-01',datePrecision:'月',type:'测厚',thickness:'1.0'}
+    ];
+    userDB.replacements=[];
+    invalidateTubeDataCache();
+    const h=history();
+    assert(h.length===2 && h[1].observedAt-h[0].observedAt===86400000,'same-month days were collapsed');
+    assert(h[1].val===7.3 && h[1].observationCount===2 && h[1].source.includes('取最小'),'same-day rule missing');
+    assert(userDB.events.length===4,'trend extraction changed raw records');
+    assert(robustTheilSenModel(h).slope<0,'one-day regression interval was discarded');
+  });
   await test('single point below threshold alerts without inventing RUL',()=>{
     events([6.4]); const d=model(); renderAIResults(d);
     assert(d.rul===null && d.replacementWarning.level==='replace' && d.priorBased===true && d.prediction.length>0 && d.reliable===false,'single-point result ' + JSON.stringify({rul:d.rul, level:d.replacementWarning && d.replacementWarning.level, prior:d.priorBased, prediction:d.prediction.length}));
@@ -87,6 +112,16 @@ window.runPredictionTests = async function () {
     assert(window.__activeTubeAnalysis.threshold===5.92,'analysis type not updated');
     assert(document.getElementById('searchResult').textContent.includes('弯管外侧 5.92'),'detail stale threshold');
     assert(document.getElementById('ai-threshold-detail').textContent.includes('5.92'),'result stale threshold');
+    const canonical=normalizedTubeCode(code);
+    assert(canonical!==code,'fixture must exercise a historical numeric suffix');
+    openTubeProfile(canonical);
+    assert(window.__activeTubeAnalysis.threshold===5.92,'canonical profile lost the selected pipe type');
+    loadLifecycle(canonical);
+    await changeAnalysisPipeType('straight');
+    for(const id of ['searchResult','lcContent']) {
+      assert(document.getElementById(id).textContent.includes('直管 6.49'),id+' did not update the adopted threshold');
+    }
+    assert(window.__activeTubeAnalysis.threshold===6.49,'switching back did not recalculate');
   });
   await test('lifecycle and exact search entries also invoke model for one point',()=>{
     events([6.4]); window.__tubePipeTypes={}; loadLifecycle(code);

@@ -19,9 +19,10 @@ function functionSource(name) {
 const NAMES = [
   'cloudEventContentKey', 'cloudEventKey', 'cloudReplacementKey', 'mergeCountNotice',
   'mergeUserDBValues', 'mergeMaterialValues', 'mergeDrawingMetaValues', 'mergeCloudValue',
-  'currentCloudValue', 'applyCloudValue', 'notifyCloudMerge', 'saveCloudValueWithMerge',
+  'currentCloudValue', 'applyCloudValue', 'notifyCloudMerge', 'saveCloudValueWithMerge', 'saveCloudValueAttempt', 'enqueueCloudStorageWrite',
   'flushCloudStorageSave', 'queueCloudStorageSave', 'cloudStorageWrite', 'cloudStorageRequest',
-  'normalizeDrawingMeta'
+  'normalizeDrawingMeta', 'cloudValuesEqual', 'validCloudValue', 'readCloudBaseline', 'rememberCloudBaseline',
+  'mergeCloudSnapshots', 'recordCloudMergeConflict', 'readCurrentCloudSnapshot'
 ];
 
 function harness(options = {}) {
@@ -42,7 +43,10 @@ function harness(options = {}) {
     cloudSaveTimers: new Map(),
     cloudPendingValues: new Map(),
     cloudSaveChains: new Map(),
+    cloudWriteEpochs: new Map(),
     cloudRevisions: new Map(),
+    cloudBaselines: new Map(),
+    cloudMergeConflicts: new Map(),
     designDrawings,
     localStorage: {
       getItem: key => store.has(key) ? store.get(key) : null,
@@ -156,12 +160,14 @@ test('409 冲突后自动合并并重试成功', async () => {
       };
     }
   });
+  h.ctx.rememberCloudBaseline('boiler_user_db', { events: [{ sourceId: 's1', code: 'A', ts: 1, desc: '云端' }], replacements: [] }, 'v0');
+  h.ctx.cloudRevisions.set('boiler_user_db', 'v0');
   h.ctx.cloudPendingValues.set('boiler_user_db', h.userDB());
   await h.ctx.flushCloudStorageSave('boiler_user_db');
   assert.equal(h.calls.writes.length, 2, '冲突后必须重试一次');
   assert.equal(h.userDB().events.length, 2, '合并后本机应包含云端新增记录');
   assert.equal(h.userDB().events.find(e => e.sourceId === 's1').desc, '本机');
-  assert.match(h.calls.toasts[0].msg, /云端新增 1 条已并入/);
+  assert.match(h.calls.toasts[0].msg, /共同基线合并/);
   assert.equal(h.calls.logs.length, 1, '合并结果必须写入维护日志');
   assert.ok(h.calls.writes[1].body.baseUpdatedAt === 'remote-v1', '重试必须基于冲突后读取的最新版本');
 });
@@ -196,11 +202,48 @@ test('网络错误时保留本机并告警，不尝试合并', async () => {
     write: () => { throw new Error('offline'); }
   });
   h.ctx.cloudRevisions.set('boiler_user_db', 'v0');
+  h.ctx.rememberCloudBaseline('boiler_user_db', h.userDB(), 'v0');
   h.ctx.cloudPendingValues.set('boiler_user_db', h.userDB());
   await h.ctx.flushCloudStorageSave('boiler_user_db');
   assert.equal(h.userDB().events.length, 1);
   assert.equal(h.calls.writes.length, 1, '网络错误不重试');
   assert.equal(h.calls.reads.length, 0, '已有版本时网络错误不再读取云端');
+});
+
+test('连续保存排队期间发生冲突，后续写入不能覆盖刚合并的云端记录', async () => {
+  const h = harness({
+    userDB: { events: [{ ts: 1, code: 'LOCAL' }], replacements: [] },
+    remote: () => ({ found: true, updatedAt: 'remote-v1', value: {
+      events: [{ ts: 3, code: 'REMOTE' }], replacements: []
+    } })
+  });
+  h.ctx.cloudRevisions.set('boiler_user_db', 'v0');
+  h.ctx.rememberCloudBaseline('boiler_user_db', { events: [], replacements: [] }, 'v0');
+  let releaseFirst;
+  let firstStarted;
+  const waiting = new Promise(resolve => { releaseFirst = resolve; });
+  const started = new Promise(resolve => { firstStarted = resolve; });
+  const writes = [];
+  h.ctx.cloudStorageWrite = async (key, value) => {
+    writes.push(JSON.parse(JSON.stringify(value)));
+    if(writes.length === 1) {
+      firstStarted();
+      await waiting;
+      return { ok: false, conflict: true };
+    }
+    h.ctx.cloudRevisions.set(key, 'v' + writes.length);
+    return { ok: true };
+  };
+  h.ctx.cloudPendingValues.set('boiler_user_db', h.userDB());
+  const first = h.ctx.flushCloudStorageSave('boiler_user_db');
+  await started;
+  h.userDB().events.push({ ts: 2, code: 'LOCAL-EDIT' });
+  h.ctx.cloudPendingValues.set('boiler_user_db', h.userDB());
+  const second = h.ctx.flushCloudStorageSave('boiler_user_db');
+  releaseFirst();
+  await Promise.all([first, second]);
+  assert.equal(writes.length, 3);
+  assert.deepEqual(writes.at(-1).events.map(event => event.code).sort(), ['LOCAL', 'LOCAL-EDIT', 'REMOTE']);
 });
 
 console.log('ok - cloud conflict: union merge for events/replacements/material/drawings');

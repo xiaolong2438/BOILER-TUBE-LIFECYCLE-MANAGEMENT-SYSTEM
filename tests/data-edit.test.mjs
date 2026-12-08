@@ -129,7 +129,7 @@ assert.match(js, /localStorage\.setItem\('boiler_dm_boiler_filter', value \|\| '
 assert.match(js, /boilerHost\.querySelectorAll\('button'\)\.forEach\(btn => btn\.classList\.toggle\('active', btn\.dataset\.boiler === savedBoiler\)\)/);
 assert.match(js, /function renderDataManagerTables\(\) \{[\s\S]*?renderDMTable\(\); renderReplacementTable\(\);\s*\}/);
 const cloudBoot = js.slice(js.indexOf('async function bootstrapCloudStorage'), js.indexOf('async function loadAuthSession'));
-assert.match(cloudBoot, /if\(localRaw !== remoteRaw\)\s*\{[\s\S]*?changed = true;/, '相同云端台账不标记变更');
+assert.match(cloudBoot, /if\(!cloudValuesEqual\(userDB, merged\.value\)\)\s*\{[\s\S]*?changed = true;/, '仅实际合并内容变化时标记台账变更');
 assert.match(cloudBoot, /if\(localMatRaw !== remoteMatRaw\)\s*\{[\s\S]*?changed = true;/, '相同云端材料不标记变更');
 assert.match(cloudBoot, /if\(changed\) invalidateTubeViews\(\);/, '云同步有变更时统一失效：活动页立即刷新，隐藏页返回时刷新（行为见 view-lifecycle.test.mjs）');
 assert.doesNotMatch(cloudBoot, /renderDataManagerTables\(\);|updateLifecycleDropdown\(\);/, '云同步不再强制重绘隐藏页面');

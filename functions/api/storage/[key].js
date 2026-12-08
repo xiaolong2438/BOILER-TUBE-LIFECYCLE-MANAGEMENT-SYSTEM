@@ -1,8 +1,11 @@
+import { authorizeSession } from '../auth/_shared.mjs';
+
 function jsonResponse(payload, init = {}) {
   return new Response(JSON.stringify(payload), {
     ...init,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
       ...(init.headers || {})
     }
   });
@@ -89,7 +92,7 @@ function splitUtf8ByBytes(text, maxBytes) {
 
 /* 兼容旧客户端：仍可直接 PUT 裸值；新客户端可附带 baseUpdatedAt 做乐观并发控制。 */
 function readPayload(request) {
-  return request.json().catch(() => null).then(body => {
+  return request.json().then(body => {
     if(body && typeof body === 'object' && !Array.isArray(body)
       && Object.prototype.hasOwnProperty.call(body, 'value')) {
       return {
@@ -164,7 +167,7 @@ export async function onRequestGet({ env, request, params }) {
     ? await env.DB.prepare('SELECT key, updated_at FROM app_kv WHERE key = ?').bind(key).first()
     : await readMainRow(env, key);
   if(!row) return jsonResponse({ found: false, key }, { status: 404 });
-  if(probe) return jsonResponse({ found: true, key, updatedAt: row.updated_at }, { headers: { 'Cache-Control': 'no-store' } });
+  if(probe) return jsonResponse({ found: true, key, updatedAt: row.updated_at });
   let parsed = null;
   try { parsed = JSON.parse(row.value); } catch { parsed = null; }
   if(parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -198,9 +201,15 @@ export async function onRequestGet({ env, request, params }) {
 }
 
 export async function onRequestPut({ env, request, params }) {
+  const authorization = await authorizeSession(env, request, { write: true });
+  if(authorization.response) return authorization.response;
   const key = safeKey(params.key);
   if(!key) return jsonResponse({ error: 'Invalid key' }, { status: 400 });
-  const { value, baseProvided, baseUpdatedAt } = await readPayload(request);
+  let payload;
+  try { payload = await readPayload(request); } catch {
+    return jsonResponse({ error: 'Invalid JSON' }, { status: 400 });
+  }
+  const { value, baseProvided, baseUpdatedAt } = payload;
   if(value === undefined) return jsonResponse({ error: 'Missing value' }, { status: 400 });
   const serialized = JSON.stringify(value);
   if(serialized === undefined) return jsonResponse({ error: 'Invalid value' }, { status: 400 });
@@ -254,7 +263,9 @@ export async function onRequestPut({ env, request, params }) {
   return jsonResponse({ ok: true, key, chunked: true, parts: pieces.length, updatedAt });
 }
 
-export async function onRequestDelete({ env, params }) {
+export async function onRequestDelete({ env, request, params }) {
+  const authorization = await authorizeSession(env, request, { write: true });
+  if(authorization.response) return authorization.response;
   const key = safeKey(params.key);
   if(!key) return jsonResponse({ error: 'Invalid key' }, { status: 400 });
   const current = await readMainRow(env, key);

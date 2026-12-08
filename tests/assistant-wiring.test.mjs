@@ -264,14 +264,17 @@ checkAsync("配置模型后分析卡片升级为模型解读，并过滤无依�
     getLLMConfig: () => ({ baseUrl: "https://llm.example/v1", apiKey: "k", model: "m" }),
     callAssistantChatCompletions: async (messages) => {
       captured.push(messages);
+      const evidence = JSON.parse(messages[1].content);
+      const mean = evidence.metrics.find(metric => metric.label === '均值').value;
+      const minimum = evidence.metrics.find(metric => metric.label === '最低').value;
       return JSON.stringify({
         title: "壁厚阶跃下降",
         insights: [
-          "平均壁厚 7.2mm，前 6 个月 7.4mm、后 6 个月 7mm，呈阶跃式下降。",
+          "平均壁厚 " + mean + "，最低壁厚 " + minimum + "，需复核低值段。",
           "另有 3 根管段壁厚低于 5.55mm，需要立即换管。"
         ],
         risk: "medium",
-        advice: "对后 6 个月的低值段安排测点复测。",
+        advice: "对低值段安排测点复测。",
         spec: { kind: "trend", metric: "thickness", dimension: "month", chartType: "line" }
       });
     }
@@ -291,10 +294,14 @@ checkAsync("配置模型后分析卡片升级为模型解读，并过滤无依�
   assert.match(html, /data-source="llm"/, "卡片应标记为模型分析");
   assert.match(html, /assistant-analysis-badge/, "应渲染模型解读徽标元素");
   assert.match(html, /模型解读/, "徽标文案应为「模型解读」，与页面「深度分析」区分");
-  assert.match(html, /平均壁厚 7\.2mm/, "有依据的模型结论应展示");
+  const expectedMean = payload.metrics.find(metric => metric.label === '均值').value;
+  const expectedMinimum = payload.metrics.find(metric => metric.label === '最低').value;
+  assert.match(expectedMean, /^\d+(?:\.\d+)?mm$/, "聚合均值应带真实壁厚单位");
+  assert.ok(html.includes('平均壁厚 ' + expectedMean), "有依据的模型均值应展示");
+  assert.ok(html.includes('最低壁厚 ' + expectedMinimum), "有依据的模型最低值应展示");
   assert.doesNotMatch(html, /5\.55/, "编造数值必须被过滤");
   assert.match(html, /1 条结论/, "应提示被过滤条数");
-  assert.match(html, /对后 6 个月的低值段安排测点复测/, "建议应展示");
+  assert.match(html, /对低值段安排测点复测/, "定性建议应展示");
 });
 
 checkAsync("只在规则置信度低时才让模型参与判意图", async () => {

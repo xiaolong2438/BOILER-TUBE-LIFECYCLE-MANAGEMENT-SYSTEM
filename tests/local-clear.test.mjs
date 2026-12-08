@@ -30,6 +30,8 @@ function harness({ cloud = true, events = [{ ts: 1 }], replacements = [{ ts: 2 }
     invalidateTubeViews: () => {},
     mlog: (kind, payload) => calls.logs.push({ kind, payload }),
     cloudStorageEnabled: () => cloud,
+    cloudWriteEpochs: new Map(), cloudSaveTimers: new Map(), cloudPendingValues: new Map(),
+    cloudBaselines: new Map(), cloudRevisions: new Map(), clearTimeout() {},
     location: { reload: () => { calls.reloads += 1; } },
     setTimeout: (fn, delay) => { calls.timers.push({ fn, delay }); },
     JSON, Date, Array
@@ -47,7 +49,8 @@ test('已连接云端：只清理本机缓存，不写云端，随后重新载�
   assert.equal(h.calls.confirms.length, 2, '需要两次确认');
   assert.match(h.calls.confirms[0], /云端共享数据不受影响/);
   assert.match(h.calls.confirms[1], /仅清理本机缓存/);
-  assert.deepEqual(h.calls.removed.sort(), ['boiler_user_db', 'boiler_user_db_backup', 'boiler_user_db_local_at']);
+  assert.deepEqual(h.calls.removed.sort(), ['boiler_cloud_baseline:boiler_user_db', 'boiler_user_db', 'boiler_user_db_backup', 'boiler_user_db_local_at']);
+  assert.equal(h.ctx.cloudWriteEpochs.get('boiler_user_db'), 1, '清缓存必须使之前排队的写任务失效');
   assert.equal(h.ctx.userDB.events.length, 0);
   assert.equal(h.ctx.userDB.replacements.length, 0);
   assert.equal(h.calls.logs[0].kind, 'clear');

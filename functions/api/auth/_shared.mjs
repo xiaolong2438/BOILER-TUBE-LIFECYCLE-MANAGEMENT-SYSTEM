@@ -10,12 +10,14 @@ export function jsonResponse(payload, init = {}) {
 
 export function getCookie(request, name) {
   const header = request.headers.get('Cookie') || '';
-  return header.split(';').map(part => part.trim()).reduce((found, part) => {
-    if(found) return found;
+  for(const segment of header.split(';')) {
+    const part = segment.trim();
     const index = part.indexOf('=');
-    if(index < 0) return '';
-    return part.slice(0, index) === name ? decodeURIComponent(part.slice(index + 1)) : '';
-  }, '');
+    if(index < 0 || part.slice(0, index) !== name) continue;
+    // 浏览器可能保留损坏的旧 cookie；解码失败应视为未登录，不能阻断登录或退出。
+    try { return decodeURIComponent(part.slice(index + 1)); } catch { return ''; }
+  }
+  return '';
 }
 
 export function sessionCookie(token, expiresAt) {
@@ -40,4 +42,21 @@ export async function getSession(env, request) {
     'SELECT sessions.username, users.role, sessions.expires_at FROM sessions JOIN users ON users.username = sessions.username WHERE token = ? AND expires_at > CURRENT_TIMESTAMP'
   ).bind(token).first();
   return row || null;
+}
+
+const WRITE_ROLES = new Set(['user', 'editor', 'admin']);
+
+/* 权限只能取自当前会话关联的用户表，不能接受 URL、请求头或请求体中的角色声明。
+   旧版 user 继续可编辑；viewer 与未知角色均不能写入。自己的密码管理独立授权。 */
+export async function authorizeSession(env, request, { write = false } = {}) {
+  const session = await getSession(env, request);
+  if(!session?.username) {
+    return { session: null, response: jsonResponse({ error: '请先登录', code: 'UNAUTHORIZED' },
+      { status: 401, headers: { 'Cache-Control': 'no-store' } }) };
+  }
+  if(write && !WRITE_ROLES.has(session.role)) {
+    return { session, response: jsonResponse({ error: '当前账号无权执行此操作', code: 'FORBIDDEN' },
+      { status: 403, headers: { 'Cache-Control': 'no-store' } }) };
+  }
+  return { session, response: null };
 }

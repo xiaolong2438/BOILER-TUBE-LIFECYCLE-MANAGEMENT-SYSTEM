@@ -1,3 +1,5 @@
+import { getCookie } from './_shared.mjs';
+
 function jsonResponse(payload, init = {}) {
   return new Response(JSON.stringify(payload), {
     ...init,
@@ -6,16 +8,6 @@ function jsonResponse(payload, init = {}) {
       ...(init.headers || {})
     }
   });
-}
-
-function getCookie(request, name) {
-  const header = request.headers.get('Cookie') || '';
-  for(const part of header.split(';')) {
-    const trimmed = part.trim();
-    const index = trimmed.indexOf('=');
-    if(index > 0 && trimmed.slice(0, index) === name) return decodeURIComponent(trimmed.slice(index + 1));
-  }
-  return '';
 }
 
 function expiredCookie() {

@@ -168,6 +168,39 @@ test('two clients retry same request while first response is in flight without d
   assert.equal(count(db, 'temperature_tx_guard'), 0);
 });
 
+test('concurrent internal-tag creation enforces case-insensitive point identity', async t => {
+  const { db, second } = fixture(t);
+  let winner;
+  db.beforeWrite = async () => {
+    winner = await call(second, pointsPost, 'POST', 'points', { requestId:'internal-create-winner', points:[point('internal-winner', { tag:'internal-CaseSensitive' })] });
+  };
+  const rejected = await call(db, pointsPost, 'POST', 'points', { requestId:'internal-create-stale', points:[point('internal-stale', { tag:'INTERNAL-casesensitive' })] });
+  assert.equal(winner.status, 200, JSON.stringify(winner.body));
+  assert.equal(rejected.status, 409, JSON.stringify(rejected.body));
+  assert.equal(count(db, 'temperature_points'), 1);
+  assert.equal(count(db, 'temperature_configs'), 1);
+  assert.equal(count(db, 'temperature_audit'), 2);
+  assert.equal(count(db, 'temperature_requests'), 1);
+});
+
+test('concurrent internal-tag edits preserve uniqueness without phantom audits', async t => {
+  const { db, second } = fixture(t);
+  const inputs = [point('bare-one', { tag:'INTERNAL-one' }), point('bare-two', { tag:'INTERNAL-two' })];
+  inputs.forEach(item => { delete item.config; });
+  await seed(db, inputs);
+  let winner;
+  db.beforeWrite = async () => {
+    winner = await call(second, pointPut, 'PUT', 'points/bare-two', { requestId:'internal-edit-winner', revision:1, tag:'internal-Shared', reason:'纠正合成编号' }, 'bob', { id:'bare-two' });
+  };
+  const rejected = await call(db, pointPut, 'PUT', 'points/bare-one', { requestId:'internal-edit-stale', revision:1, tag:'INTERNAL-shared', reason:'纠正合成编号' }, 'alice', { id:'bare-one' });
+  assert.equal(winner.status, 200, JSON.stringify(winner.body));
+  assert.equal(rejected.status, 409, JSON.stringify(rejected.body));
+  const current = await call(db, pointsGet, 'GET', 'points');
+  assert.equal(current.body.items.find(item => item.id === 'bare-one').tag, 'INTERNAL-one');
+  assert.equal(count(db, 'temperature_audit'), 3);
+  assert.equal(count(db, 'temperature_requests'), 2);
+});
+
 test('two-client revision conflict preserves winning point and writes no phantom audit', async t => {
   const { db, second } = fixture(t);
   await seed(db);

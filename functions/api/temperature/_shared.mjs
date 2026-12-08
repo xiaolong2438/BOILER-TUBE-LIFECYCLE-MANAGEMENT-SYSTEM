@@ -1,4 +1,4 @@
-import { getSession, jsonResponse } from '../auth/_shared.mjs';
+import { authorizeSession, jsonResponse } from '../auth/_shared.mjs';
 import '../../../assets/app/assistant-core-v1.js';
 import '../../../assets/app/overtemperature-core-v1.js';
 
@@ -20,8 +20,11 @@ export function endpoint(fn) {
     const work = { ...context };
     try {
       if (!context.env?.DB?.prepare || !context.env.DB.batch) fail(503, 'DATABASE_UNAVAILABLE', '超温数据库未配置');
-      const session = await getSession(context.env, context.request);
-      if (!session?.username) fail(401, 'UNAUTHORIZED', '请先登录');
+      const authorization = await authorizeSession(context.env, context.request, {
+        write: !['GET', 'HEAD'].includes(context.request.method.toUpperCase())
+      });
+      if (authorization.response) return authorization.response;
+      const session = authorization.session;
       Object.assign(work, { db: context.env.DB, actor: session.username, now: Date.now() });
       const result = await fn(work);
       return jsonResponse(result, { headers: { 'Cache-Control': 'no-store' } });

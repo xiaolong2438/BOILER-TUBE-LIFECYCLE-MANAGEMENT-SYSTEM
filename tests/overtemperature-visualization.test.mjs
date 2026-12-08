@@ -31,7 +31,7 @@ assert.match(css, /\.ot-viz-card\s*\{/, '可视化卡片样式必须存在');
 assert.match(css, /\.ot-heat-legend\s*\{/, '热力图图例样式必须存在');
 assert.match(css, /\.ot-point-legend\s*\{/, '测点图例样式必须存在');
 assert.match(css, /\.ot-bar-row\s*\{[^}]*cursor:\s*pointer/, '可点击条形必须有指针提示');
-assert.match(css, /@media \(min-width: 1700px\)[\s\S]*\.ot-viz-grid\s*\{[^}]*repeat\(2/, '宽屏才并排，窄屏保持单列可读');
+assert.match(css, /@media \(min-width: 1200px\)[\s\S]*\.ot-viz-grid\s*\{[^}]*minmax\(0, 2fr\) minmax\(0, 3fr\)/, '宽屏并排并给共轴时段图留出更宽空间，窄屏保持单列');
 
 /* 月份 × 测点矩阵：按点按月做区间并集，管屏留空待检修确认，单元格可下钻。 */
 assert.match(ui, /function monthPointMatrix\(rows, limit\)/, '月份 × 测点矩阵数据函数必须存在');
@@ -74,7 +74,10 @@ assert.match(css, /\.ot-band-warn\s*\{/, '中幅度分档必须有独立样式')
 
 const box = { console, document: null };
 box.window = box;
-vm.runInContext(ui, vm.createContext(box));
+vm.createContext(box);
+vm.runInContext(readFileSync(new URL('../assets/app/assistant-core-v1.js', import.meta.url), 'utf8'), box);
+vm.runInContext(readFileSync(new URL('../assets/app/overtemperature-core-v1.js', import.meta.url), 'utf8'), box);
+vm.runInContext(ui, box);
 const at = value => Date.parse(value + '+08:00');
 const rows = [
   { point: { id: 'p1', name: '测点一', unit: '1', tag: 'T1', panel: '' }, summary: { intervals: [
@@ -133,4 +136,42 @@ assert.deepEqual(Array.from(lifetimeRows, item => item.point.id), ['life1', 'lif
 assert.equal(lifetimeRows[0].bands.b1.ms + lifetimeRows[0].bands.b3.ms, lifetimeRows[0].lifetime.durationMs, '各档之和必须等于终身累计');
 assert.equal(box.BTOvertemperature.lifetimeMatrix([]).length, 0, '空输入必须安全返回空矩阵');
 
-console.log('ok - overtemperature visualization accumulates monthly, yearly and lifetime per exact point with screening bands');
+// The shared axis clips to the query window and preserves distinct points.
+const from = at('2026-10-16T01:00:00'), to = at('2026-10-16T03:00:00');
+const timeline = box.BTOvertemperature.intervalTimeline([rows[0], { ...rows[1], summary: { intervals: [
+  { startAt: at('2026-10-16T02:30:00'), endAt: at('2026-10-16T03:30:00') }
+] } }, rows[2]], { from, to });
+assert.deepEqual(Array.from(timeline.lanes, lane => lane.point.id), ['p1', 'p2', 'p3']);
+assert.equal(timeline.lanes[0].intervals[0].startAt, from);
+assert.equal(timeline.lanes[1].intervals[0].endAt, to);
+assert.equal(timeline.lanes[2].intervals.length, 0);
+assert.equal(timeline.union.length, 1);
+assert.equal(timeline.durationMs, 7200000, 'shared time must be counted once');
+assert.equal(box.BTOvertemperature.intervalTimeline([rows[2]], { from, to }).union.length, 0);
+assert.match(ui, /data-action="timelineDetail"/);
+assert.match(ui, /name === 'timelineSources'/);
+
+assert.deepEqual(Array.from(timeline.overlaps, i => [i.startAt, i.endAt, i.pointCount]), [[at('2026-10-16T02:30:00'), at('2026-10-16T02:48:59'), 2]]);
+assert.equal(timeline.overlapDurationMs, 1139000, 'only the duration with two points belongs in the overlap lane');
+
+const origin = at('2026-10-01T00:00:00');
+const row = (id, unit, tag, ranges) => ({ point: { id, unit, tag, name: '同名测点' }, summary: { intervals: ranges.map(([a, b]) => ({ startAt: origin + a * 1000, endAt: origin + b * 1000 })) } });
+const p = row('p', '1', 'T1', [[0, 10], [1, 5], [4, 10]]);
+const duplicatePoint = row('duplicate', '1', ' t1 ', [[2, 8]]);
+const pOtherUnit = row('sameTagOtherUnit', '2', 'T1', [[4, 7]]);
+const q = row('q', '1', 'T2', [[6, 9]]);
+const r = row('r', '1', 'T3', [[9, 10]]);
+const t = box.BTOvertemperature.intervalTimeline([p, duplicatePoint, pOtherUnit, q, r], { from: origin + 3000, to: origin + 9500 });
+assert.deepEqual(Array.from(t.overlaps, i => [(i.startAt - origin) / 1000, (i.endAt - origin) / 1000, i.pointCount, Array.from(i.laneIndices)]), [
+  [4, 6, 2, [0, 1, 2]], [6, 7, 3, [0, 1, 2, 3]], [7, 8, 2, [0, 1, 3]], [8, 9, 2, [0, 3]], [9, 9.5, 2, [0, 4]]
+], 'count unit + canonical Tag once, preserve participants as boundaries change and clip the result');
+assert.equal(t.overlapDurationMs, 5500);
+assert.equal(t.durationMs, 6500);
+assert.equal(box.BTOvertemperature.intervalTimeline([p, duplicatePoint]).overlaps.length, 0, 'overlapping records or duplicate identity alone do not count as distinct points');
+const touching = box.BTOvertemperature.intervalTimeline([row('a', '1', 'A', [[0, 5]]), row('b', '1', 'B', [[5, 10]])]);
+assert.equal(touching.union.length, 1, 'adjacent spans join in the union');
+assert.equal(touching.overlaps.length, 0, 'sharing an endpoint does not create overlap');
+assert.equal(touching.overlapDurationMs, 0);
+assert.match(css, /\.ot-time-overlap \.ot-time-bar::after[^}]*repeating-linear-gradient/, 'overlap encoding must differ from the union without relying on color alone');
+
+console.log('ok - exact-point totals, dedicated distinct-point overlap lane, half-open boundaries, and clipped union');

@@ -1,0 +1,93 @@
+/* 通用可视化容器、首页 SVG 覆盖图、材料库存图与高级折叠备查区 */
+.analysis-disclosure {
+  border-radius: 12px;
+  border: 1px solid var(--line, rgba(128,150,170,.24));
+  background: var(--surface-glass-1, var(--bg-1));
+  transition: border-color .16s ease, box-shadow .16s ease;
+}
+.analysis-disclosure:hover { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
+.analysis-disclosure > summary {
+  cursor: pointer;
+  font-weight: 650;
+  font-size: .92rem;
+  color: var(--text-hi, var(--text));
+  padding: 6px 2px;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.analysis-disclosure > summary::-webkit-details-marker { display: none; }
+.analysis-disclosure > summary::after {
+  content: '展开明细 ▾';
+  font-size: .75rem;
+  font-weight: 600;
+  color: var(--accent);
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+}
+.analysis-disclosure[open] > summary { margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid var(--line-subtle, var(--line)); }
+.analysis-disclosure[open] > summary::after { content: '收起明细 ▴'; }
+.analysis-disclosure > summary:focus-visible, .op-bar:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+#dashboardGapChart, .op-stock { min-width: 0; }
+.op-dash-chart-wrap { padding: 8px 10px; display: flex; align-items: center; justify-content: center; }
+.op-dash-svg { width: 100%; height: 100%; display: block; }
+.op-svg-row { cursor: pointer; }
+.op-svg-row:hover .op-svg-hit, .op-svg-row:focus-visible .op-svg-hit { fill: color-mix(in srgb, var(--accent) 9%, transparent); }
+.op-svg-row:focus-visible { outline: none; }
+.health-side-metric small { display: block; margin-top: 2px; font-size: 10px; color: var(--text-dim); font-weight: 400; }
+
+/* 受热面材料库：已登记备件库存图 */
+.op-stock {
+  border-radius: 14px;
+  border: 1px solid var(--line, rgba(128,150,170,.24));
+  background: linear-gradient(160deg, var(--surface-glass-1, var(--bg-1)), var(--surface-glass-2, var(--bg-2)));
+  box-shadow: var(--shadow-card, 0 8px 28px rgba(0,0,0,.08));
+}
+.op-chart-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid var(--line-subtle, var(--line)); }
+.op-chart-head h3 { margin: 0; color: var(--text-hi, var(--text)); font-size: 1.02rem; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+.op-chart-head h3::before { content: ''; width: 4px; height: 15px; border-radius: 2px; background: var(--accent); }
+.op-chart-head p, .op-empty { margin: .4rem 0; color: var(--text-dim); font-size: .82rem; }
+.op-chart-head > strong { font-size: 1.3rem; color: var(--text-hi); font-variant-numeric: tabular-nums; }
+.op-chart-head small { font-size: .72rem; color: var(--text-dim); }
+.op-bars {
+  display: grid;
+  gap: 5px;
+  margin-top: 10px;
+  padding: 8px;
+  border-radius: 10px;
+  background: var(--surface-sunken, rgba(120,140,160,.05));
+  border: 1px solid var(--line-subtle, var(--line));
+}
+.op-bar, .op-risk { display: grid; grid-template-columns: minmax(8rem, 1.1fr) minmax(4rem, 1.8fr) minmax(5rem, auto); align-items: center; gap: 10px; color: var(--text-hi); font-size: .82rem; min-width: 0; }
+.op-bar {
+  background: var(--bg-1, rgba(255,255,255,.02));
+  font: inherit;
+  font-size: .82rem;
+  text-align: left;
+  border: 1px solid var(--line-subtle, transparent);
+  border-radius: 8px;
+  padding: 7px 10px;
+  min-height: 38px;
+  cursor: pointer;
+  transition: transform .15s ease, border-color .15s ease, box-shadow .15s ease;
+}
+.op-bar:hover { transform: translateX(3px); border-color: color-mix(in srgb, var(--accent) 55%, transparent); box-shadow: 0 3px 12px rgba(0,0,0,.06); }
+.op-bar > span:first-child, .op-risk > span:first-child { overflow-wrap: anywhere; font-weight: 600; }
+.op-bar b, .op-risk b { font-variant-numeric: tabular-nums; text-align: right; color: var(--accent); }
+.op-track { position: relative; display: block; height: 12px; background: var(--surface-sunken); border-radius: 99px; overflow: hidden; box-shadow: inset 0 1px 2px rgba(0,0,0,.1), inset 0 0 0 1px var(--line); }
+.op-track::after { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; border-left: 1px dashed var(--line); pointer-events: none; }
+.op-track i { display: block; width: var(--op-value); height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--ok, #16a34a), var(--accent)); }
+.op-risk .op-track i { background: linear-gradient(90deg, var(--warn), var(--danger)); }
+.op-axis { display: flex; justify-content: space-between; margin: .75rem 5rem 0 6.6rem; font-size: .72rem; color: var(--text-dim); }
+.op-risk { padding: 5px 0; grid-template-columns: minmax(5rem, 1fr) minmax(1rem, .8fr) auto; }
+.op-stock select { max-width: 100%; border-radius: 8px; padding: 4px 8px; }
+@media(max-width:700px) {
+  .op-bar, .op-risk { grid-template-columns: minmax(0, 1fr) minmax(2rem, 1.05fr) auto; gap: 7px; }
+  .op-bar { min-height: 44px; }
+  .op-axis { margin-inline: 33% 4.75rem; }
+}

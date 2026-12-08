@@ -1,0 +1,1345 @@
+/* ==========================================================================
+   BOILER-TUBE LCMS · HUD TECH  ★ 第四主题「战术 HUD 指挥舱」
+   --------------------------------------------------------------------------
+   独立绘制层：只在 html[data-theme="hud"] 下生效，不影响 浅色 / 深色 / 液态玻璃。
+   设计语言参考工业大屏（发电模拟经营驾驶舱）：
+     · 锐利直角几何（2px 圆角）替代圆润玻璃卡片
+     · 面板四角刻度 + 编号表头（01 / 02 …）+ 英文副标
+     · 青绿 #2ff3e0 主色 + 电蓝 #4da6ff 副色，高饱和语义色
+     · 扫描光带 / 粒子连线 / 呼吸描边 三类克制的常驻动效
+     · 等宽制表数字（tabular-nums）与 DIN 风格显示字
+   动效全部可被 prefers-reduced-motion 关闭，打印时自动隐藏装饰层。
+   ========================================================================== */
+
+/* ---------- 0. 令牌层：整体替换调色板与几何 ---------- */
+html[data-theme="hud"] {
+  /* 基底：更深的冷黑，把发光衬托出来 */
+  --bg-0: #03070f;
+  --bg-1: #050d18;
+  --bg-2: #08131f;
+  --bg-3: #0b1a27;
+  --bg-4: #0e2131;
+
+  /* 平面漆面：HUD 不用玻璃渐变，用极薄的半透明面板 */
+  --surface-glass-1: rgba(9, 24, 38, 0.82);
+  --surface-glass-2: rgba(7, 19, 31, 0.88);
+  --surface-elevated: rgba(12, 30, 46, 0.92);
+  --surface-sunken: rgba(4, 12, 21, 0.78);
+
+  /* 主色：青绿（HUD 绿松石）+ 电蓝副色 */
+  --accent: #2ff3e0;
+  --accent-bright: #7bfff2;
+  --accent-deep: #14a89e;
+  --accent-darker: #0a6e69;
+  --accent-glow: rgba(47, 243, 224, 0.38);
+  --accent-ink: #02120f;
+
+  /* 文本：略带青色偏置，模拟荧光屏白点 */
+  --text: #ddf3f6;
+  --text-hi: #f1fffd;
+  --text-mid: #b6d6e0;
+  --text-dim: #7c9aab;
+  --text-faint: #55707f;
+  --text-ghost: #33495a;
+
+  /* 语义色：高饱和、大屏可读 */
+  --danger: #ff5c7a;
+  --danger-soft: #ff829a;
+  --danger-deep: #93203a;
+  --warn: #ffb547;
+  --warn-soft: #ffcd7a;
+  --warn-deep: #8a5a08;
+  --ok: #3cf5a0;
+  --ok-soft: #78ffc0;
+  --ok-deep: #0a6b47;
+  --info-violet: #9d8cff;
+  --info-violet-soft: #c0b4ff;
+
+  /* 描边：全部带青，细而亮 */
+  --line-subtle: rgba(47, 243, 224, 0.09);
+  --line: rgba(47, 243, 224, 0.18);
+  --line-strong: rgba(47, 243, 224, 0.34);
+  --line-bright: rgba(123, 255, 242, 0.62);
+  --line-glow: rgba(47, 243, 224, 0.7);
+
+  /* 发光：更硬更短，像真空荧光屏 */
+  --glow-accent: 0 0 18px rgba(47, 243, 224, 0.40), 0 0 6px rgba(47, 243, 224, 0.24);
+  --glow-soft: 0 0 40px -14px rgba(47, 243, 224, 0.42);
+  --glow-sharp: 0 0 12px rgba(47, 243, 224, 0.72);
+
+  /* 阴影：大屏几乎不用投影，改用描边+内发光表达层级 */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.5);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.5);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.55);
+  --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.6);
+  --shadow-xl: 0 20px 54px rgba(0, 0, 0, 0.65);
+  --shadow-2xl: 0 28px 92px rgba(0, 0, 0, 0.72);
+  --shadow-card: 0 0 0 1px rgba(47, 243, 224, 0.05) inset,
+                 0 0 34px -18px rgba(47, 243, 224, 0.5),
+                 0 10px 28px -18px rgba(0, 0, 0, 0.9);
+  --shadow-lift: 0 0 0 1px rgba(47, 243, 224, 0.10) inset,
+                 0 0 46px -14px rgba(47, 243, 224, 0.55),
+                 0 16px 40px -18px rgba(0, 0, 0, 0.9);
+  --shadow-pop: 0 0 60px -12px rgba(47, 243, 224, 0.45),
+                0 24px 64px -16px rgba(0, 0, 0, 0.85);
+
+  /* 字体：显示字走 DIN 系，数字强制等宽 */
+  --font-display: 'Bahnschrift', 'DIN Alternate', 'DIN Condensed', 'Inter', 'Segoe UI Variable Display', 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'Cascadia Code', Consolas, monospace;
+
+  /* 几何：锐角化，这是"科技感"最大的单项变量 */
+  --radius-2xl: 3px;
+  --radius-xl: 3px;
+  --radius-lg: 2px;
+  --radius-md: 2px;
+  --radius-sm: 2px;
+  --radius-xs: 1px;
+
+  /* HUD 私有令牌 */
+  --hud-c1: #2ff3e0;
+  --hud-c2: #4da6ff;
+  --hud-c3: #9d8cff;
+  --hud-corner: rgba(47, 243, 224, 0.55);
+  --hud-hairline: rgba(47, 243, 224, 0.16);
+  --hud-head-tint: rgba(47, 243, 224, 0.09);
+  --hud-card-pad-y: 24px;
+  --hud-card-pad-x: 26px;
+
+  /* 图表调色板：与 HUD 主色对齐 */
+  --chart-accent: #2ff3e0;
+  --chart-accent-2: #4da6ff;
+  --chart-accent-soft: rgba(47, 243, 224, 0.12);
+  --chart-accent-faint: rgba(47, 243, 224, 0.05);
+  --chart-grid: rgb(104, 168, 190);
+  --chart-label: #79a3b3;
+  --chart-title: #d8f5f8;
+  --chart-green: #3cf5a0;
+  --chart-green-soft: rgba(60, 245, 160, 0.24);
+  --chart-green-line: rgba(60, 245, 160, 0.28);
+  --chart-red: #ff5c7a;
+  --chart-red-soft: #ff9aae;
+  --chart-red-zone-1: rgba(255, 92, 122, 0.05);
+  --chart-red-zone-2: rgba(255, 92, 122, 0.18);
+  --chart-orange: #ffb547;
+  --chart-violet: #9d8cff;
+  --chart-pink: #ff8fb8;
+  --chart-panel: rgba(4, 14, 24, 0.72);
+  --chart-panel-1: rgba(6, 24, 38, 0.72);
+  --chart-panel-2: rgba(2, 8, 15, 0.9);
+  --chart-panel-stroke: rgba(47, 243, 224, 0.16);
+  --chart-dot-fill: #04121a;
+  --chart-tip-bg: rgba(3, 14, 22, 0.97);
+  --chart-tip-stroke: rgba(47, 243, 224, 0.45);
+  --chart-tip-val: #7bfff2;
+  --chart-hover-line: rgba(47, 243, 224, 0.5);
+  --chart-bar-base: rgba(8, 38, 52, 0.8);
+
+  /* 锅炉分布图（内联 SVG 读 --dg-*） */
+  --dg-bg-1: #061520;
+  --dg-bg-2: #030b13;
+  --dg-fire-1: #ff6a2b;
+  --dg-fire-2: #ff9a3c;
+  --dg-fire-3: #ffc04d;
+  --dg-drum-1: #1d3f4d;
+  --dg-drum-2: #102633;
+  --dg-drum-3: #08161f;
+  --dg-tube-line: rgba(47, 243, 224, 0.18);
+  --dg-grid: rgba(47, 243, 224, 0.06);
+  --dg-title: #7bfff2;
+  --dg-title-line: rgba(47, 243, 224, 0.55);
+  --dg-meta: #55707f;
+  --dg-annot: #8fa9b6;
+  --dg-annot-strong: #cfe8ee;
+  --dg-structure: #2b4655;
+  --dg-structure-2: #35576a;
+  --dg-furnace-fill: rgba(6, 16, 26, 0.62);
+  --dg-shaft-fill: rgba(6, 16, 26, 0.5);
+  --dg-watermark: #2b4655;
+  --dg-burner: #0a1a26;
+  --dg-drum-stroke: #2ff3e0;
+  --dg-drum-text: #a7fff6;
+
+  color-scheme: dark;
+}
+
+html[data-theme="hud"] {
+  background: var(--bg-0);
+  color: var(--text);
+}
+
+/* body 必须透明：否则它自己的背景会盖住负 z-index 的粒子画布与 body::before 冷调层。
+   底色统一由 <html> 承担（html 的背景会传播到画布最底层）。 */
+html[data-theme="hud"] body {
+  background: transparent;
+  color: var(--text);
+}
+
+/* 底色再压一层冷调径向，避免大面积纯黑显得"空" */
+html[data-theme="hud"] body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: -3;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 1100px 620px at 50% -12%, rgba(47, 243, 224, 0.075), transparent 66%),
+    radial-gradient(ellipse 780px 560px at 92% 104%, rgba(77, 166, 255, 0.06), transparent 64%),
+    radial-gradient(ellipse 620px 480px at 6% 88%, rgba(157, 140, 255, 0.045), transparent 62%);
+}
+
+html[data-theme="hud"] ::selection {
+  background: rgba(47, 243, 224, 0.28);
+  color: #ffffff;
+}
+
+/* ---------- 1. 背景层：40px 精密网格 + 径向渐隐 ---------- */
+html[data-theme="hud"] .bg-grid {
+  background-image:
+    linear-gradient(rgba(47, 243, 224, 0.052) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(47, 243, 224, 0.052) 1px, transparent 1px),
+    linear-gradient(rgba(77, 166, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(77, 166, 255, 0.03) 1px, transparent 1px);
+  background-size: 160px 160px, 160px 160px, 32px 32px, 32px 32px;
+  mask-image: radial-gradient(ellipse 128% 108% at 50% 0%, black 34%, transparent 88%);
+  opacity: 1;
+}
+
+html[data-theme="hud"] .bg-glow {
+  background:
+    radial-gradient(ellipse 760px 460px at 12% -6%, rgba(47, 243, 224, 0.10), transparent 66%),
+    radial-gradient(ellipse 640px 520px at 94% 96%, rgba(77, 166, 255, 0.085), transparent 62%),
+    radial-gradient(ellipse 900px 420px at 56% 118%, rgba(157, 140, 255, 0.055), transparent 66%);
+  animation: auroraBreath 24s ease-in-out infinite alternate;
+}
+
+/* 粒子连线画布（由 hud-tech-v1.js 注入） */
+.hud-particles {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  display: none;
+  opacity: 0.85;
+}
+html[data-theme="hud"] .hud-particles { display: block; }
+
+/* 扫描光带（由 hud-tech-v1.js 注入） */
+.hud-scan {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: -220px;
+  height: 190px;
+  z-index: 60;
+  pointer-events: none;
+  display: none;
+  background: linear-gradient(180deg,
+    transparent,
+    rgba(47, 243, 224, 0.028) 42%,
+    rgba(47, 243, 224, 0.055) 52%,
+    rgba(47, 243, 224, 0.018) 62%,
+    transparent);
+  animation: hudScanSweep 12s linear infinite;
+}
+html[data-theme="hud"] .hud-scan { display: block; }
+
+@keyframes hudScanSweep {
+  0% { top: -220px; }
+  100% { top: 108vh; }
+}
+
+/* 视口四角框（由 hud-tech-v1.js 注入） */
+.hud-frame {
+  position: fixed;
+  inset: 0;
+  z-index: 130;
+  pointer-events: none;
+  display: none;
+}
+html[data-theme="hud"] .hud-frame { display: block; }
+
+.hud-frame i {
+  position: absolute;
+  width: 26px;
+  height: 26px;
+  border: 2px solid var(--hud-corner);
+  opacity: 0.75;
+}
+.hud-frame i:nth-child(1) { left: 8px; top: 8px; border-right: 0; border-bottom: 0; }
+.hud-frame i:nth-child(2) { right: 8px; top: 8px; border-left: 0; border-bottom: 0; }
+.hud-frame i:nth-child(3) { left: 8px; bottom: 8px; border-right: 0; border-top: 0; }
+.hud-frame i:nth-child(4) { right: 8px; bottom: 8px; border-left: 0; border-top: 0; }
+
+/* ---------- 2. 顶栏：仪表盘机头 ---------- */
+html[data-theme="hud"] .app-topbar {
+  min-height: 62px;
+  padding: 10px 30px;
+  background: linear-gradient(180deg, rgba(5, 16, 26, 0.97), rgba(3, 9, 16, 0.93));
+  border-bottom: 1px solid var(--line);
+  box-shadow: 0 1px 0 rgba(47, 243, 224, 0.10) inset, 0 8px 26px -12px rgba(0, 0, 0, 0.9);
+  backdrop-filter: blur(18px) saturate(1.3);
+}
+
+/* 顶栏底部走一条会流动的高光，是 HUD 最便宜也最有效的"活"信号 */
+html[data-theme="hud"] .app-topbar::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg,
+    transparent,
+    rgba(47, 243, 224, 0.15) 16%,
+    rgba(123, 255, 242, 0.85) 50%,
+    rgba(47, 243, 224, 0.15) 84%,
+    transparent);
+  background-size: 240% 100%;
+  animation: hudTopbarFlow 7s linear infinite;
+  opacity: 0.8;
+}
+
+@keyframes hudTopbarFlow {
+  0% { background-position: 180% 0; }
+  100% { background-position: -80% 0; }
+}
+
+html[data-theme="hud"] .topbar-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: 2.2px;
+  color: var(--text-hi);
+  text-shadow: 0 0 18px rgba(47, 243, 224, 0.35);
+}
+
+/* 标题前的菱形改成"双竖线"刻度，更像仪表标识 */
+html[data-theme="hud"] .topbar-title::before {
+  width: 3px;
+  height: 14px;
+  border-radius: 0;
+  background: var(--accent);
+  box-shadow: 0 0 10px var(--accent), 4px 0 0 -1px rgba(47, 243, 224, 0.35);
+  transform: none;
+}
+
+html[data-theme="hud"] .topbar-chip {
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: rgba(9, 26, 40, 0.8);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  letter-spacing: 0.4px;
+  box-shadow: none;
+}
+
+html[data-theme="hud"] .topbar-chip:hover {
+  color: var(--accent-bright);
+  border-color: var(--line-strong);
+  background: rgba(12, 34, 50, 0.9);
+  box-shadow: 0 0 18px -6px var(--accent-glow);
+}
+
+html[data-theme="hud"] .topbar-demo-toggle {
+  border-radius: 2px;
+  border-color: var(--line);
+  background: rgba(9, 26, 40, 0.8);
+  font-size: 11.5px;
+}
+
+/* ---------- 3. 左侧指令栏：导航刻度 ---------- */
+html[data-theme="hud"] .app-rail {
+  width: 252px;
+  background: linear-gradient(180deg, rgba(4, 13, 22, 0.97), rgba(2, 7, 13, 0.99));
+  border-right: 1px solid var(--line);
+  box-shadow: none;
+}
+
+html[data-theme="hud"] .app-rail::after {
+  display: block;
+  background: linear-gradient(180deg,
+    transparent,
+    rgba(47, 243, 224, 0.55) 18%,
+    rgba(47, 243, 224, 0.18) 74%,
+    transparent);
+}
+
+html[data-theme="hud"] .rail-logo {
+  padding: 16px 16px 14px;
+  background: linear-gradient(180deg, rgba(47, 243, 224, 0.06), transparent);
+  border-bottom: 1px solid var(--line);
+}
+
+html[data-theme="hud"] .rail-logo .logo-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 2px;
+  border: 1px solid var(--line-strong);
+  background: linear-gradient(150deg, rgba(47, 243, 224, 0.15), rgba(10, 40, 52, 0.5));
+  box-shadow: 0 0 22px -8px var(--accent-glow), inset 0 0 16px rgba(47, 243, 224, 0.10);
+}
+
+html[data-theme="hud"] .rail-logo .logo-icon svg {
+  fill: var(--accent);
+  filter: drop-shadow(0 0 6px rgba(47, 243, 224, 0.55));
+}
+
+html[data-theme="hud"] .rail-logo .logo-text h1 {
+  background: linear-gradient(100deg, #ffffff 8%, #b9fff7 52%, var(--accent) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  font-size: 13px;
+  letter-spacing: 0.4px;
+}
+
+html[data-theme="hud"] .rail-logo .logo-text p {
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  letter-spacing: 1.5px;
+  opacity: 0.85;
+}
+
+html[data-theme="hud"] .nav-caption {
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 2px;
+  font-weight: 600;
+}
+
+html[data-theme="hud"] .nav-btn {
+  min-height: 38px;
+  border-radius: 2px;
+  border: 1px solid transparent;
+  border-left: 2px solid transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+  letter-spacing: 0.3px;
+  transition: color 0.18s ease, background 0.18s ease, border-color 0.18s ease;
+}
+
+html[data-theme="hud"] .nav-btn::before {
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  border-radius: 0;
+  transform: scaleY(1);
+}
+
+html[data-theme="hud"] .nav-btn:hover {
+  color: var(--text-hi);
+  background: linear-gradient(90deg, rgba(47, 243, 224, 0.09), rgba(47, 243, 224, 0.01) 88%);
+  border-color: transparent;
+  border-left-color: rgba(47, 243, 224, 0.4);
+}
+
+html[data-theme="hud"] .nav-btn.active {
+  color: var(--accent-bright);
+  background: linear-gradient(90deg, rgba(47, 243, 224, 0.16), rgba(47, 243, 224, 0.02) 92%);
+  border-color: transparent;
+  border-left-color: var(--accent);
+  box-shadow: inset 0 0 22px -8px rgba(47, 243, 224, 0.55);
+}
+
+html[data-theme="hud"] .nav-btn.active::before {
+  box-shadow: 0 0 12px var(--accent);
+}
+
+html[data-theme="hud"] .nav-btn svg {
+  opacity: 0.8;
+}
+
+html[data-theme="hud"] .nav-btn.active svg {
+  opacity: 1;
+  filter: drop-shadow(0 0 6px rgba(47, 243, 224, 0.6));
+}
+
+html[data-theme="hud"] .rail-foot {
+  background: linear-gradient(0deg, rgba(47, 243, 224, 0.05), transparent);
+  border-top-color: var(--line);
+}
+
+/* ---------- 4. HUD 面板基类：四角刻度 + 编号表头 ---------- */
+/* 四角由 hud-tech-v1.js 注入 <i class="hud-cn tl/tr/bl/br"> */
+.hud-cn {
+  display: none;
+}
+
+html[data-theme="hud"] .hud-cn {
+  display: block;
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid var(--hud-corner);
+  pointer-events: none;
+  z-index: 3;
+  opacity: 0.9;
+  transition: opacity 0.3s ease, border-color 0.3s ease;
+}
+
+html[data-theme="hud"] .hud-cn.tl { left: 0; top: 0; border-right: 0; border-bottom: 0; }
+html[data-theme="hud"] .hud-cn.tr { right: 0; top: 0; border-left: 0; border-bottom: 0; }
+html[data-theme="hud"] .hud-cn.bl { left: 0; bottom: 0; border-right: 0; border-top: 0; }
+html[data-theme="hud"] .hud-cn.br { right: 0; bottom: 0; border-left: 0; border-top: 0; }
+
+html[data-theme="hud"] .hud-panel:hover .hud-cn {
+  border-color: var(--accent-bright);
+  opacity: 1;
+}
+
+/* 面板编号 chip（由 hud-tech-v1.js 注入 <b class="hud-no">） */
+.hud-no {
+  display: none;
+}
+
+html[data-theme="hud"] .hud-no {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 22px;
+  height: 17px;
+  padding: 0 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 1px;
+  background: rgba(47, 243, 224, 0.08);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.6px;
+  line-height: 1;
+  text-shadow: 0 0 8px rgba(47, 243, 224, 0.6);
+}
+
+/* ---- 4.1 卡片：平面 + 细描边 + 四角 ---- */
+html[data-theme="hud"] .card {
+  position: relative;
+  padding: var(--hud-card-pad-y) var(--hud-card-pad-x);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: linear-gradient(172deg, rgba(9, 25, 39, 0.9), rgba(4, 12, 21, 0.94));
+  backdrop-filter: blur(6px);
+  box-shadow: var(--shadow-card);
+  transition: border-color 0.28s ease, box-shadow 0.28s ease;
+}
+
+html[data-theme="hud"] .card::before {
+  display: none;
+}
+
+html[data-theme="hud"] .card:hover {
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-lift);
+}
+
+/* 卡片表头：编号 + 标题 + 细分割线 */
+html[data-theme="hud"] .card-title {
+  gap: 10px;
+  margin-bottom: 18px;
+  padding-bottom: 11px;
+  border-bottom: 1px solid var(--hud-hairline);
+  color: var(--text-hi);
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 1.6px;
+}
+
+html[data-theme="hud"] .card-title::before {
+  width: 3px;
+  height: 13px;
+  border-radius: 0;
+  background: var(--accent);
+  box-shadow: 0 0 9px var(--accent);
+  transform: none;
+}
+
+html[data-theme="hud"] .card-title::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(47, 243, 224, 0.22), transparent 72%);
+}
+
+/* ---- 4.2 语义栏：4 格状态带 → HUD 指标条 ---- */
+html[data-theme="hud"] .dashboard-status-band {
+  gap: 1px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--hud-hairline);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+html[data-theme="hud"] .dashboard-status-item {
+  position: relative;
+  min-height: 78px;
+  padding: 18px 20px;
+  background: linear-gradient(172deg, rgba(8, 22, 35, 0.96), rgba(3, 10, 18, 0.98));
+  backdrop-filter: none;
+  transition: background 0.24s ease;
+}
+
+/* 每格底部一条彩条，颜色跟语义走 */
+html[data-theme="hud"] .dashboard-status-item::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: linear-gradient(90deg, var(--hud-tone, var(--accent)), transparent 78%);
+  opacity: 0.55;
+  transition: opacity 0.24s ease;
+}
+
+html[data-theme="hud"] .dashboard-status-item:hover {
+  background: linear-gradient(172deg, rgba(11, 30, 46, 0.98), rgba(5, 14, 24, 1));
+}
+
+html[data-theme="hud"] .dashboard-status-item:hover::after {
+  opacity: 1;
+}
+
+html[data-theme="hud"] .dashboard-status-item.ok { --hud-tone: var(--ok); }
+html[data-theme="hud"] .dashboard-status-item.brand { --hud-tone: var(--hud-c2); }
+
+html[data-theme="hud"] .dashboard-status-item .ds-ico {
+  width: 42px;
+  height: 42px;
+  border-radius: 2px;
+  border: 1px solid var(--line);
+  background: rgba(47, 243, 224, 0.06);
+  box-shadow: inset 0 0 16px rgba(47, 243, 224, 0.08);
+  backdrop-filter: none;
+}
+
+html[data-theme="hud"] .dashboard-status-item .ds-ico svg {
+  width: 20px;
+  height: 20px;
+  filter: drop-shadow(0 0 6px currentColor);
+}
+
+html[data-theme="hud"] .dashboard-status-item .ds-body > span {
+  color: var(--text-dim);
+  font-size: 11.5px;
+  letter-spacing: 1px;
+}
+
+html[data-theme="hud"] .dashboard-status-item strong {
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-hi);
+  text-shadow: 0 0 22px rgba(47, 243, 224, 0.30);
+}
+
+html[data-theme="hud"] .dashboard-status-item.ok strong {
+  color: var(--ok-soft);
+  text-shadow: 0 0 22px rgba(60, 245, 160, 0.42);
+}
+
+html[data-theme="hud"] .dashboard-status-item.brand strong {
+  color: var(--accent-bright);
+  text-shadow: 0 0 24px rgba(47, 243, 224, 0.5);
+}
+
+/* ---- 4.3 指挥中心三栏 ---- */
+html[data-theme="hud"] .dashboard-command-center {
+  gap: 16px;
+}
+
+html[data-theme="hud"] .command-column,
+html[data-theme="hud"] .command-core {
+  position: relative;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: linear-gradient(174deg, rgba(9, 25, 39, 0.9), rgba(4, 12, 21, 0.95));
+  backdrop-filter: blur(6px);
+  box-shadow: var(--shadow-card);
+}
+
+html[data-theme="hud"] .command-column {
+  padding: 16px;
+}
+
+html[data-theme="hud"] .command-core {
+  padding: 18px 20px;
+  border-color: var(--line-strong);
+  overflow: visible;
+  box-shadow: var(--shadow-lift);
+}
+
+html[data-theme="hud"] .command-core::before {
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg,
+    transparent,
+    rgba(47, 243, 224, 0.9) 28%,
+    rgba(123, 255, 242, 1) 50%,
+    rgba(47, 243, 224, 0.9) 72%,
+    transparent);
+  box-shadow: 0 0 14px rgba(47, 243, 224, 0.55);
+  animation: hudCoreBreath 4.5s ease-in-out infinite;
+}
+
+@keyframes hudCoreBreath {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+html[data-theme="hud"] .command-section-title {
+  margin-bottom: 12px;
+  color: var(--text-hi);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 1.6px;
+}
+
+html[data-theme="hud"] .command-section-title > span:first-child::before {
+  width: 3px;
+  height: 12px;
+  border-radius: 0;
+  background: var(--accent);
+  box-shadow: 0 0 9px var(--accent);
+}
+
+html[data-theme="hud"] .command-section-title > span:last-child {
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 1px;
+}
+
+/* 指标卡：左侧发光竖条 + 右上菱形（参考大屏 KPI 手法） */
+html[data-theme="hud"] .command-metric {
+  position: relative;
+  padding: 13px 14px 13px 17px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: linear-gradient(150deg, rgba(10, 28, 42, 0.9), rgba(5, 14, 24, 0.92));
+  box-shadow: none;
+  color: var(--text-dim);
+  font-size: 11.5px;
+  letter-spacing: 0.8px;
+  overflow: hidden;
+}
+
+html[data-theme="hud"] .command-metric::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--hud-c1);
+  box-shadow: 0 0 12px var(--hud-c1);
+}
+
+html[data-theme="hud"] .command-metric::after {
+  content: '';
+  position: absolute;
+  right: -26px;
+  top: -26px;
+  width: 74px;
+  height: 74px;
+  border: 1px solid currentColor;
+  border-radius: 0;
+  background: none;
+  opacity: 0.13;
+  transform: rotate(45deg);
+}
+
+html[data-theme="hud"] .command-metric.danger { --hud-c1: var(--danger); border-color: rgba(255, 92, 122, 0.32); color: var(--danger); }
+html[data-theme="hud"] .command-metric.warn { --hud-c1: var(--warn); border-color: rgba(255, 181, 71, 0.32); color: var(--warn); }
+
+html[data-theme="hud"] .command-metric .value {
+  margin-top: 6px;
+  font-size: 27px;
+  font-weight: 700;
+  color: var(--text-hi);
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 0 20px rgba(47, 243, 224, 0.32);
+  filter: none;
+}
+
+html[data-theme="hud"] .command-metric.danger .value {
+  color: var(--danger-soft);
+  text-shadow: 0 0 20px rgba(255, 92, 122, 0.45);
+}
+
+html[data-theme="hud"] .command-metric.warn .value {
+  color: var(--warn-soft);
+  text-shadow: 0 0 20px rgba(255, 181, 71, 0.42);
+}
+
+/* 任务卡：去掉圆角与内阴影，左竖条常亮 */
+html[data-theme="hud"] .hero-task-item {
+  padding: 12px 13px 12px 16px;
+  border: 1px solid var(--line-subtle);
+  border-radius: 2px;
+  background: rgba(7, 20, 32, 0.86);
+  box-shadow: none;
+  transition: background 0.2s ease, border-color 0.2s ease, transform 0.2s ease;
+}
+
+html[data-theme="hud"] .hero-task-item::before {
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  border-radius: 0;
+  box-shadow: 0 0 10px var(--tone, var(--accent));
+}
+
+html[data-theme="hud"] .hero-task-item:hover {
+  background: rgba(11, 30, 46, 0.95);
+  border-color: var(--line-strong);
+  transform: translateX(2px);
+}
+
+html[data-theme="hud"] .hero-task-item .prio {
+  border-radius: 1px;
+  font-family: var(--font-mono);
+  letter-spacing: 0.5px;
+}
+
+html[data-theme="hud"] .hero-task-item .title {
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+html[data-theme="hud"] .hero-task-item .meta {
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.3px;
+}
+
+/* ---- 4.4 环形健康度：加装外圈刻度与准星 ---- */
+html[data-theme="hud"] .health-ring {
+  background:
+    radial-gradient(circle at center, #041018 0 47%, transparent 48%),
+    conic-gradient(var(--health-color, var(--accent)) calc(var(--health-value) * 1%), rgba(47, 243, 224, 0.06) 0);
+  box-shadow: inset 0 0 0 13px rgba(3, 9, 15, 0.96),
+              0 0 62px -16px var(--health-color, var(--accent)),
+              0 0 0 1px rgba(47, 243, 224, 0.10);
+}
+
+html[data-theme="hud"] .health-ring::before {
+  inset: -14px;
+  background: repeating-conic-gradient(
+    from -90deg,
+    color-mix(in srgb, var(--health-color, var(--accent)) 72%, transparent) 0deg 0.5deg,
+    transparent 0.5deg 5deg
+  );
+  opacity: 0.95;
+}
+
+html[data-theme="hud"] .health-ring::after {
+  inset: 8%;
+  border: 1px dashed rgba(47, 243, 224, 0.22);
+  border-radius: 50%;
+  opacity: 1;
+}
+
+html[data-theme="hud"] .health-ring-inner {
+  width: 57%;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 26%, rgba(10, 30, 44, 0.98), rgba(2, 7, 12, 1));
+  box-shadow: inset 0 0 30px rgba(47, 243, 224, 0.10);
+}
+
+html[data-theme="hud"] .health-ring-inner strong {
+  font-size: 46px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-hi);
+  text-shadow: 0 0 26px color-mix(in srgb, var(--health-color, var(--accent)) 62%, transparent);
+}
+
+html[data-theme="hud"] .health-ring-inner span {
+  color: var(--text-dim);
+  font-size: 10.5px;
+  letter-spacing: 2px;
+}
+
+/* 右侧对比指标：改成上下切割的读数条 */
+html[data-theme="hud"] .health-side-metrics .ai-metric,
+html[data-theme="hud"] .health-side-metrics > div {
+  border-radius: 2px;
+  border-color: var(--line);
+  background: rgba(6, 18, 29, 0.86);
+  box-shadow: none;
+}
+
+/* ---- 4.5 趋势图容器：加一层扫描网格 ---- */
+html[data-theme="hud"] .trend-chart-wrap {
+  position: relative;
+  height: 294px;
+  border: 1px solid var(--line-subtle);
+  border-radius: 2px;
+  background:
+    linear-gradient(180deg, rgba(4, 15, 24, 0.9), rgba(2, 7, 13, 0.95));
+  box-shadow: inset 0 0 40px -18px rgba(47, 243, 224, 0.35);
+  overflow: hidden;
+}
+
+html[data-theme="hud"] .trend-chart-wrap::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgba(47, 243, 224, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(47, 243, 224, 0.045) 1px, transparent 1px);
+  background-size: 26px 26px;
+  mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.9), transparent 78%);
+}
+
+/* ---- 4.6 受热面排名与风险信号 ---- */
+html[data-theme="hud"] .surface-item {
+  padding: 10px 12px;
+  border: 1px solid var(--line-subtle);
+  border-left: 2px solid var(--hud-c2);
+  border-radius: 2px;
+  background: rgba(7, 20, 32, 0.82);
+  box-shadow: none;
+  transition: background 0.2s ease, border-color 0.2s ease;
+}
+
+html[data-theme="hud"] .surface-item:hover {
+  background: rgba(11, 32, 48, 0.94);
+  border-color: var(--line);
+  border-left-color: var(--accent);
+}
+
+html[data-theme="hud"] .surface-item .name {
+  font-size: 12px;
+  color: var(--text);
+  letter-spacing: 0.4px;
+}
+
+html[data-theme="hud"] .surface-item .score {
+  font-family: var(--font-display);
+  font-variant-numeric: tabular-nums;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--accent-bright);
+}
+
+html[data-theme="hud"] .surface-item .meta {
+  color: var(--text-faint);
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+}
+
+html[data-theme="hud"] .surface-bar,
+html[data-theme="hud"] .progress-bar {
+  height: 4px;
+  border-radius: 0;
+  background: rgba(47, 243, 224, 0.08);
+  box-shadow: none;
+}
+
+html[data-theme="hud"] .command-warning {
+  padding: 9px 12px;
+  border: 1px solid var(--line-subtle);
+  border-left-width: 2px;
+  border-radius: 2px;
+  background: rgba(6, 18, 29, 0.85);
+  box-shadow: none;
+}
+
+html[data-theme="hud"] .command-warning:hover {
+  border-color: var(--line-strong);
+  border-left-color: var(--accent);
+  background: rgba(10, 30, 45, 0.95);
+  box-shadow: 0 0 22px -10px var(--accent-glow);
+  transform: translateX(2px);
+}
+
+html[data-theme="hud"] .command-warning strong {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text);
+  letter-spacing: 0.2px;
+}
+
+html[data-theme="hud"] .command-warning span {
+  color: var(--text-faint);
+  font-size: 10.5px;
+}
+
+/* 在线指示：脉冲更急促，像真实采样 */
+html[data-theme="hud"] .command-live {
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.4px;
+}
+
+html[data-theme="hud"] .command-live-dot {
+  width: 7px;
+  height: 7px;
+  box-shadow: 0 0 12px rgba(60, 245, 160, 0.9), 0 0 3px #ffffff inset;
+  animation: pulse 1.8s ease-in-out infinite;
+}
+
+/* ---- 4.7 分段控件（全厂 / 1# / 2#） ---- */
+html[data-theme="hud"] .unit-switch {
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: rgba(3, 10, 17, 0.8);
+  box-shadow: none;
+}
+
+html[data-theme="hud"] .unit-switch button {
+  border-radius: 1px;
+  color: var(--text-dim);
+  font-size: 12px;
+  letter-spacing: 0.8px;
+}
+
+html[data-theme="hud"] .unit-switch button:hover {
+  color: var(--accent-bright);
+  background: rgba(47, 243, 224, 0.07);
+}
+
+html[data-theme="hud"] .unit-switch button.active {
+  color: var(--accent-ink);
+  background: linear-gradient(135deg, var(--accent), var(--accent-deep));
+  box-shadow: 0 0 18px -4px var(--accent-glow);
+  font-weight: 700;
+}
+
+/* ---------- 5. 视图标题：HUD 面板头 ---------- */
+html[data-theme="hud"] .section-title {
+  margin-bottom: 20px;
+  padding: 0 0 14px;
+  border-bottom: 1px solid var(--line);
+  align-items: center;
+  gap: 12px;
+}
+
+html[data-theme="hud"] .section-title::before {
+  width: 3px;
+  height: 22px;
+  border-radius: 0;
+  background: linear-gradient(180deg, var(--accent-bright), var(--accent) 60%, transparent);
+  box-shadow: 0 0 14px var(--accent);
+}
+
+html[data-theme="hud"] .section-title h2 {
+  font-size: 23px;
+  font-weight: 700;
+  letter-spacing: 3px;
+  background: linear-gradient(180deg, #ffffff 22%, #b6fff6 58%, var(--accent) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 0 18px rgba(47, 243, 224, 0.32));
+}
+
+html[data-theme="hud"] .section-title .sub {
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 2.6px;
+  text-transform: uppercase;
+}
+
+/* 标题右侧补一条渐隐走线，填满空白 */
+html[data-theme="hud"] .section-title::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  min-width: 40px;
+  background: linear-gradient(90deg, rgba(47, 243, 224, 0.28), transparent 88%);
+}
+
+/* ---------- 6. 控件层：按钮 / 表单 / 表格 ---------- */
+html[data-theme="hud"] .btn {
+  padding: 10px 18px;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: rgba(8, 24, 36, 0.85);
+  color: var(--text);
+  font-size: 12.5px;
+  letter-spacing: 1px;
+  box-shadow: none;
+  backdrop-filter: none;
+  overflow: hidden;
+}
+
+html[data-theme="hud"] .btn::before {
+  background: linear-gradient(90deg, transparent, rgba(47, 243, 224, 0.18), transparent);
+  transform: translateX(-100%);
+  transition: transform 0.5s var(--ease-out);
+}
+
+html[data-theme="hud"] .btn:hover {
+  border-color: var(--accent);
+  background: rgba(11, 32, 46, 0.95);
+  color: var(--accent-bright);
+  box-shadow: 0 0 24px -8px var(--accent-glow);
+  transform: none;
+}
+
+html[data-theme="hud"] .btn:hover::before {
+  transform: translateX(100%);
+  opacity: 1;
+}
+
+html[data-theme="hud"] .btn:active {
+  transform: translateY(1px);
+}
+
+html[data-theme="hud"] .btn-ai {
+  border-color: rgba(157, 140, 255, 0.55);
+  background: linear-gradient(135deg, rgba(76, 56, 150, 0.55), rgba(24, 20, 60, 0.85));
+  color: #ddd6ff;
+}
+
+html[data-theme="hud"] .btn-ai:hover {
+  border-color: var(--info-violet);
+  color: #ffffff;
+  box-shadow: 0 0 26px -8px rgba(157, 140, 255, 0.7);
+}
+
+html[data-theme="hud"] .btn-outline {
+  border-color: var(--line);
+  background: rgba(6, 18, 28, 0.6);
+  color: var(--text-mid);
+}
+
+html[data-theme="hud"] .btn-danger {
+  border-color: rgba(255, 92, 122, 0.5);
+  background: rgba(60, 12, 22, 0.7);
+  color: #ffb3c2;
+}
+
+html[data-theme="hud"] input,
+html[data-theme="hud"] select,
+html[data-theme="hud"] textarea {
+  border: 1px solid var(--line) !important;
+  border-radius: 2px !important;
+  background: rgba(4, 13, 21, 0.9) !important;
+  color: var(--text) !important;
+  font-size: 12.5px;
+  box-shadow: none;
+}
+
+html[data-theme="hud"] input:focus,
+html[data-theme="hud"] select:focus,
+html[data-theme="hud"] textarea:focus {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 1px rgba(47, 243, 224, 0.28), 0 0 20px -8px var(--accent-glow) !important;
+}
+
+html[data-theme="hud"] input::placeholder,
+html[data-theme="hud"] textarea::placeholder {
+  color: var(--text-ghost);
+}
+
+html[data-theme="hud"] thead th {
+  background: rgba(8, 26, 38, 0.95) !important;
+  color: var(--text-dim) !important;
+  border-bottom: 1px solid var(--line) !important;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  font-weight: 600;
+}
+
+html[data-theme="hud"] tbody td {
+  border-bottom-color: rgba(47, 243, 224, 0.07) !important;
+  color: var(--text-mid);
+  font-size: 12.5px;
+}
+
+html[data-theme="hud"] tbody tr:nth-child(even) td {
+  background: rgba(47, 243, 224, 0.018);
+}
+
+html[data-theme="hud"] tbody tr:hover td {
+  background: rgba(47, 243, 224, 0.06);
+}
+
+html[data-theme="hud"] .table-wrap,
+html[data-theme="hud"] .inventory-matrix-wrap {
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: rgba(4, 13, 21, 0.7);
+  box-shadow: none;
+}
+
+html[data-theme="hud"] .code-output,
+html[data-theme="hud"] .code-preview,
+html[data-theme="hud"] .log-box {
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: rgba(3, 11, 18, 0.9);
+  color: var(--accent-bright);
+  box-shadow: inset 0 0 34px -16px rgba(47, 243, 224, 0.4);
+}
+
+html[data-theme="hud"] .code-output .code,
+html[data-theme="hud"] .code-segment {
+  color: var(--accent-bright);
+  text-shadow: 0 0 18px rgba(47, 243, 224, 0.45);
+  font-family: var(--font-mono);
+}
+
+/* LLM / 助手面板：紫色系压低饱和，避免和大屏青绿打架 */
+html[data-theme="hud"] .llm-panel {
+  border-color: rgba(157, 140, 255, 0.24);
+}
+
+html[data-theme="hud"] .llm-view-tab.active {
+  border-color: var(--info-violet);
+  color: var(--info-violet-soft);
+  background: rgba(157, 140, 255, 0.12);
+}
+
+html[data-theme="hud"] .llm-report-section,
+html[data-theme="hud"] .llm-result {
+  border-radius: 2px;
+  border-color: rgba(157, 140, 255, 0.22);
+  background: linear-gradient(95deg, rgba(157, 140, 255, 0.07), rgba(157, 140, 255, 0.01));
+}
+
+/* 主题菜单与弹层 */
+html[data-theme="hud"] .theme-menu {
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: rgba(5, 16, 26, 0.98);
+  box-shadow: var(--shadow-pop);
+  backdrop-filter: blur(24px);
+}
+
+html[data-theme="hud"] .theme-option {
+  border-radius: 1px;
+}
+
+html[data-theme="hud"] .theme-option:hover {
+  background: rgba(47, 243, 224, 0.07);
+}
+
+html[data-theme="hud"] .theme-option.active {
+  border-color: var(--line-strong);
+  background: rgba(47, 243, 224, 0.10);
+}
+
+html[data-theme="hud"] .password-panel,
+html[data-theme="hud"] .data-edit-panel,
+html[data-theme="hud"] .assistant-panel {
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: rgba(5, 16, 26, 0.98);
+  box-shadow: var(--shadow-pop);
+}
+
+html[data-theme="hud"] .toast {
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: rgba(6, 20, 30, 0.97);
+  color: var(--text);
+  box-shadow: var(--shadow-pop);
+}
+
+html[data-theme="hud"] ::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, rgba(47, 243, 224, 0.42), rgba(47, 243, 224, 0.2));
+}
+
+html[data-theme="hud"] ::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(180deg, rgba(47, 243, 224, 0.7), rgba(47, 243, 224, 0.35));
+}
+
+/* 页脚：改成走马灯式观察条 */
+html[data-theme="hud"] footer {
+  border-top: 1px solid var(--line);
+  color: var(--text-ghost);
+  font-family: var(--font-mono);
+  letter-spacing: 3.2px;
+  background: linear-gradient(180deg, transparent, rgba(47, 243, 224, 0.03));
+}
+
+/* 主题切换按钮里的 HUD 图标：默认隐藏，由 theme-toggle-v1.js 控制显隐 */
+.theme-ico-hud { display: none; }
+
+/* 读数变更的一次性高亮（由 hud-tech-v1.js 的 flash() 打上/摘掉） */
+html[data-theme="hud"] .hud-flash {
+  animation: hudValueFlash 0.9s var(--ease-out);
+}
+
+@keyframes hudValueFlash {
+  0% { color: var(--accent-bright); text-shadow: 0 0 26px rgba(47, 243, 224, 0.9); }
+  100% { }
+}
+
+/* ---------- 7. 入场动效：面板自下而上点亮 ---------- */
+@media (prefers-reduced-motion: no-preference) {
+  html[data-theme="hud"] .view.active .hud-panel {
+    animation: hudPanelIn 0.5s var(--ease-out) both;
+  }
+
+  html[data-theme="hud"] .view.active .hud-panel:nth-child(2) { animation-delay: 0.05s; }
+  html[data-theme="hud"] .view.active .hud-panel:nth-child(3) { animation-delay: 0.1s; }
+  html[data-theme="hud"] .view.active .hud-panel:nth-child(4) { animation-delay: 0.15s; }
+  html[data-theme="hud"] .view.active .hud-panel:nth-child(n + 5) { animation-delay: 0.2s; }
+}
+
+@keyframes hudPanelIn {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* ---------- 8. 响应式：小屏收敛装饰层，保证可读 ---------- */
+@media (max-width: 1100px) {
+  html[data-theme="hud"] {
+    --hud-card-pad-y: 20px;
+    --hud-card-pad-x: 20px;
+  }
+  html[data-theme="hud"] .hud-frame i { width: 18px; height: 18px; }
+}
+
+@media (max-width: 700px) {
+  html[data-theme="hud"] .hud-frame,
+  html[data-theme="hud"] .hud-scan { display: none; }
+  html[data-theme="hud"] .section-title h2 { font-size: 19px; letter-spacing: 1.6px; }
+  html[data-theme="hud"] .dashboard-status-item { min-height: 64px; padding: 12px; }
+  html[data-theme="hud"] .dashboard-status-item strong { font-size: 20px; }
+}
+
+/* 用户要求减少动态效果：关掉所有常驻装饰动画 */
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="hud"] .hud-scan,
+  html[data-theme="hud"] .hud-particles { display: none !important; }
+  html[data-theme="hud"] .app-topbar::after,
+  html[data-theme="hud"] .command-core::before { animation: none; }
+}
+
+/* 打印：只留内容 */
+@media print {
+  .hud-scan,
+  .hud-frame,
+  .hud-particles,
+  .hud-cn { display: none !important; }
+  html[data-theme="hud"] .card,
+  html[data-theme="hud"] .command-column,
+  html[data-theme="hud"] .command-core {
+    background: #ffffff !important;
+    border: 1px solid #999999 !important;
+    box-shadow: none !important;
+  }
+}

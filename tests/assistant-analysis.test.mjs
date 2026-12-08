@@ -443,7 +443,7 @@ check("parseModelAnalysis 兼容 ```json 围栏与无效 JSON", () => {
   const spec = A.parseAnalysis("壁厚趋势", {});
   const result = A.runAnalysis(spec, buildSnapshot());
   const evidence = A.buildEvidence("壁厚趋势", spec, result);
-  const fenced = "```json\n" + JSON.stringify({ insights: ["均值 " + result.metrics[2].value + "，数据稳定。"], risk: "low" }) + "\n```";
+  const fenced = "```json\n" + JSON.stringify({ insights: ["均值 " + result.metrics.find(m => m.label === '均值').value + "，数据稳定。"], risk: "low" }) + "\n```";
   const parsedFenced = A.parseModelAnalysis(fenced, evidence);
   assert.equal(parsedFenced.ok, true);
 
@@ -460,13 +460,13 @@ check("parseModelAnalysis 拒绝非法口径，只保留白名单字段", () => 
   const result = A.runAnalysis(spec, buildSnapshot());
   const evidence = A.buildEvidence("壁厚趋势", spec, result);
   const parsed = A.parseModelAnalysis(JSON.stringify({
-    insights: ["均值 " + result.metrics[2].value + "，可以关注。"],
+    insights: ["均值 " + result.metrics.find(m => m.label === '均值').value + "，可以关注。"],
     spec: { kind: "drop_table", metric: "profit", dimension: "galaxy", chartType: "pie3d" }
   }), evidence);
   assert.equal(parsed.ok, true);
   assert.equal(parsed.specPatch, null, "全部非法时不应给出口径建议");
   const partial = A.parseModelAnalysis(JSON.stringify({
-    insights: ["均值 " + result.metrics[2].value + "，可以关注。"],
+    insights: ["均值 " + result.metrics.find(m => m.label === '均值').value + "，可以关注。"],
     spec: { kind: "ranking", dimension: "sys", chartType: "hbar", metric: "profit" }
   }), evidence);
   assert.deepEqual(JSON.parse(JSON.stringify(partial.specPatch)), { kind: "ranking", dimension: "sys", chartType: "hbar" });
@@ -484,9 +484,9 @@ check("mergeAnalysisSpec 换口径时自动补默认图表并重算标题", () =
 });
 
 check("isGrounded 支持百分比换算，maskPii 抹掉管码与联系方式", () => {
-  const numbers = { "0.054": true, "5.4": true, "7.2": true };
-  assert.equal(A.isGrounded("累计下降 5.4%", numbers), true);
-  assert.equal(A.isGrounded("累计下降 9.9%", numbers), false);
+  const evidence = { facts:[{ value:0.054, unit:'ratio' }, { value:7.2, unit:'mm' }] };
+  assert.equal(A.isGrounded("累计下降 5.4%", evidence), true);
+  assert.equal(A.isGrounded("累计下降 9.9%", evidence), false);
   const masked = A.maskPii("1G-SLB-WB-F000-R003-Q001 联系电话 13800138000 邮箱 a@b.com");
   assert.ok(!masked.includes("1G-SLB-WB-F000-R003-Q001"));
   assert.ok(masked.includes("[管码]"));
@@ -525,15 +525,17 @@ check("auditNumericClaims 对全部可追溯的报告放行", () => {
 check("auditNumericClaims 支持百分比换算，证据过少时跳过", () => {
   const audit = A.auditNumericClaims("置信度 8.2%", "0.082");
   assert.equal(audit.skipped, true, "证据里数字太少时不应误报");
+  assert.equal(audit.ok, false, "未完成审计不等于校验通过");
+  assert.equal(audit.status, 'unknown');
 
   const percent = A.auditNumericClaims("置信度 8.2%", "置信度 0.082，样本 12 条，跨度 3 年");
   assert.equal(percent.skipped, false);
   assert.equal(percent.ok, true, "0.082 与 8.2% 应视为同一数值");
 });
 
-check("auditNumericClaims 不把年份当成编造", () => {
-  const audit = A.auditNumericClaims("2024 年至 2026 年壁厚由 7.4 降至 7.0", "壁厚 7.4mm 与 7.0mm，样本 8 条");
-  assert.equal(audit.count, 0, "年份不应被标记");
+check("auditNumericClaims 仅放行证据中出现的年份窗口", () => {
+  const audit = A.auditNumericClaims("2024 年至 2026 年壁厚由 7.4 降至 7.0", "2024年至2026年壁厚 7.4mm 与 7.0mm，样本 8 条");
+  assert.equal(audit.count, 0, "已提供的年份窗口不应被标记");
 });
 
 /* ---------------- 与 core 的意图联动 ---------------- */

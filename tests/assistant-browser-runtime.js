@@ -113,6 +113,9 @@ window.runAssistantTests = async function () {
   }
 
   await test('assistant launcher and panel are mounted', async () => {
+    const lazyLauncher = document.getElementById('assistant-lazy-launcher');
+    assert(lazyLauncher, 'on-demand assistant launcher missing');
+    lazyLauncher.click();
     const ok = await until(() => window.BTAssistant && document.getElementById('assistantLauncher') && document.getElementById('assistantPanel'));
     assert(ok, 'launcher or panel not mounted');
     assert(typeof window.BTAssistant.open === 'function', 'facade missing open()');

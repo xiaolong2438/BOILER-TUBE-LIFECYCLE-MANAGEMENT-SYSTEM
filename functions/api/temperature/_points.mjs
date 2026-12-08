@@ -48,6 +48,11 @@ function insertConfig(db, config) {
 function updatePoint(db, point, expected) {
   return stmt(db, 'UPDATE temperature_points SET tag = ?, active = ?, revision = ?, updated_at = ?, payload = ? WHERE id = ? AND revision = ?', point.tag, Number(point.active), point.revision, point.updatedAt, JSON.stringify(point), point.id, expected);
 }
+function tagGuard(db, point) {
+  // Internal tags preserve the ID's spelling. Their identity is still
+  // case-insensitive, including when another client commits after our snapshot.
+  return guard(db, 'NOT EXISTS (SELECT 1 FROM temperature_points WHERE unit = ? AND UPPER(tag) = UPPER(?) AND id <> ?)', [point.unit, point.tag, point.id]);
+}
 export const listPoints = endpoint(async context => {
   const filter = filters(context.request);
   const data = await snapshot(context.db);
@@ -67,7 +72,7 @@ export const createPoints = endpoint(async context => {
     const existing = [...data.points, ...items].find(item => item.id === point.id || (item.unit === point.unit && item.tag.toUpperCase() === point.tag.toUpperCase()));
     if (existing) fail(409, 'POINT_EXISTS', '测点id或同机组tag已存在', { current: existing });
     items.push(point);
-    operations.push(...guard(tx.db, 'NOT EXISTS (SELECT 1 FROM temperature_points WHERE id = ? OR (unit = ? AND tag = ?))', [point.id, point.unit, point.tag]), insertPoint(tx.db, point), audit(tx, 'point', null, point, reason));
+    operations.push(...tagGuard(tx.db, point), insertPoint(tx.db, point), audit(tx, 'point', null, point, reason));
     if (input.config !== undefined) {
       const config = configInput(input.config, point, [...data.configs, ...configs], [], tx);
       configs.push(config);
@@ -102,7 +107,7 @@ export const editPoint = endpoint(async context => {
   if (body.active !== undefined) item.active = boolean(body.active, true, 'active');
   const duplicate = data.points.find(other => other.id !== point.id && other.unit === item.unit && other.tag.toUpperCase() === item.tag.toUpperCase());
   if (duplicate) fail(409, 'TAG_EXISTS', '同机组tag已存在', { current: point });
-  return commit(tx, [...pointGuard(tx.db, row), updatePoint(tx.db, item, point.revision), audit(tx, 'point', point, item, reason)], { item, serverTime: tx.now }, { pointId });
+  return commit(tx, [...pointGuard(tx.db, row), ...tagGuard(tx.db, item), updatePoint(tx.db, item, point.revision), audit(tx, 'point', point, item, reason)], { item, serverTime: tx.now }, { pointId });
 });
 export const appendConfig = endpoint(async context => {
   const tx = await readWrite(context);

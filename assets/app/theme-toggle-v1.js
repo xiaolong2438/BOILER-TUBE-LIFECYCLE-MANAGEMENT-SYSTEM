@@ -1,11 +1,11 @@
-/* 主题切换：浅色（默认）/ 深色 / 液态玻璃，偏好持久化到 localStorage('blcms-theme')。 */
+/* 主题切换：浅色（默认）/ 深色 / 液态玻璃 / 战术 HUD，偏好持久化到 localStorage('blcms-theme')。 */
 (function () {
   'use strict';
 
   var STORAGE_KEY = 'blcms-theme';
-  var THEMES = ['light', 'dark', 'glass'];
-  var THEME_META = { light: '#eef3f6', dark: '#02050c', glass: '#071426' };
-  var THEME_LABEL = { light: '浅色', dark: '深色', glass: '液态玻璃' };
+  var THEMES = ['light', 'dark', 'glass', 'hud'];
+  var THEME_META = { light: '#eef3f6', dark: '#02050c', glass: '#071426', hud: '#03070f' };
+  var THEME_LABEL = { light: '浅色', dark: '深色', glass: '液态玻璃', hud: '战术 HUD' };
   var root = document.documentElement;
 
   function normalize(theme) {
@@ -25,7 +25,8 @@
       var icons = {
         light: button.querySelector('.theme-ico-moon'),
         dark: button.querySelector('.theme-ico-sun'),
-        glass: button.querySelector('.theme-ico-glass')
+        glass: button.querySelector('.theme-ico-glass'),
+        hud: button.querySelector('.theme-ico-hud')
       };
       Object.keys(icons).forEach(function (name) {
         if (icons[name]) icons[name].style.display = name === theme ? 'block' : 'none';

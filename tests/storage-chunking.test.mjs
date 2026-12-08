@@ -12,6 +12,10 @@ function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'bt-storage-'));
   const db = new D1(join(directory, 'isolated.sqlite'));
   db.sql.exec(schema);
+  db.sql.prepare('INSERT INTO users (username, role, password_hash, salt, iterations) VALUES (?, ?, ?, ?, ?)')
+    .run('synthetic-editor', 'user', 'fixture-not-a-password', 'fixture-salt', 1);
+  db.sql.prepare('INSERT INTO sessions (token, username, expires_at) VALUES (?, ?, ?)')
+    .run('synthetic-editor-session', 'synthetic-editor', '2999-01-01 00:00:00');
   t.after(() => { db.sql.close(); rmSync(directory, { recursive: true, force: true }); });
   return { db };
 }
@@ -19,7 +23,8 @@ function fixture(t) {
 async function call(db, handler, method, key, body, query = '') {
   const request = new Request('https://synthetic.example/api/storage/' + encodeURIComponent(key) + query, {
     method,
-    ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    headers: { Cookie: 'bt_session=synthetic-editor-session', 'Content-Type': 'application/json' },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) })
   });
   const response = await handler({ env: { DB: db }, request, params: { key } });
   return { status: response.status, body: await response.json(), headers: response.headers };
@@ -73,6 +78,7 @@ test('大值自动分块存储，GET 透明拼回且内容逐字节一致', asyn
   const get = await call(db, onRequestGet, 'GET', 'boiler_design_drawings');
   assert.equal(get.status, 200);
   assert.deepEqual(get.body.value, value, '拼回后的值必须与原值完全一致');
+  assert.equal(get.headers.get('Cache-Control'), 'no-store', '分块业务值同样不可缓存');
 
   const chunkRows = await countRows(db, 'boiler\_design\_drawings#%');
   assert.equal(chunkRows, put.body.parts, '分块行数应与 parts 一致');
@@ -148,7 +154,11 @@ test('图纸内容 GET 允许浏览器缓存，元数据仍不缓存', async (t)
   const meta = await call(db, onRequestPut, 'PUT', 'boiler_design_drawings_meta', { value: [{ id: 'a' }] });
   assert.equal(meta.status, 200);
   const metaGet = await call(db, onRequestGet, 'GET', 'boiler_design_drawings_meta');
-  assert.equal(metaGet.headers.get('Cache-Control'), null, '元数据键不得被浏览器缓存');
+  assert.equal(metaGet.headers.get('Cache-Control'), 'no-store', '元数据键必须显式禁用缓存');
+
+  const missingContent = await call(db, onRequestGet, 'GET', 'boiler_drawing_content:missing');
+  assert.equal(missingContent.status, 404);
+  assert.equal(missingContent.headers.get('Cache-Control'), 'no-store', '404 响应不得被缓存');
 
   await call(db, onRequestPut, 'PUT', 'boiler_drawing_thumb:demo', { value: 'data:image/jpeg;base64,' + 'B'.repeat(40000) });
   const thumb = await call(db, onRequestGet, 'GET', 'boiler_drawing_thumb:demo');
@@ -168,6 +178,7 @@ test('probe=1 只返回存在性与版本，不返回内容', async (t) => {
 
   const missing = await call(db, onRequestGet, 'GET', 'probe_missing', undefined, '?probe=1');
   assert.equal(missing.status, 404);
+  assert.equal(missing.headers.get('Cache-Control'), 'no-store');
 });
 
 test('baseUpdatedAt 并发冲突返回 409，且旧值保持不变', async (t) => {
@@ -271,7 +282,8 @@ test('两个分块写入并发时仅一个提交成功，胜者值可完整读�
 function callRawParams(db, handler, method, rawParamsKey, body, query = '') {
   const request = new Request('https://synthetic.example/api/storage/' + rawParamsKey + query, {
     method,
-    ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    headers: { Cookie: 'bt_session=synthetic-editor-session', 'Content-Type': 'application/json' },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) })
   });
   return handler({ env: { DB: db }, request, params: { key: rawParamsKey } }).then(r => r.json());
 }
@@ -301,4 +313,34 @@ test('非法百分号序列与解码后仍含非法字符的键名被拒绝', as
   assert.equal(put2.error, 'Invalid key');
   const put3 = await callRawParams(db, onRequestPut, 'PUT', 'path%2Finjection', { value: { a: 1 } });
   assert.equal(put3.error, 'Invalid key');
+});
+
+test('非法或截断 JSON 不得覆盖已提交的值及分块', async (t) => {
+  const { db } = fixture(t);
+  for (const value of [{ records: ['existing'] }, { data: '已保存'.repeat(20000) }]) {
+    const saved = await call(db, onRequestPut, 'PUT', 'invalid_json_key', { value });
+    assert.equal(saved.status, 200);
+    const previous = await mainRow(db, 'invalid_json_key');
+    const previousChunkCount = await countRows(db, 'invalid_json_key#%');
+    for (const body of ['', '{"value":', 'not-json']) {
+      const response = await onRequestPut({
+        env: { DB: db }, params: { key: 'invalid_json_key' },
+        request: new Request('https://synthetic.example/api/storage/invalid_json_key', {
+          method: 'PUT', headers: { Cookie: 'bt_session=synthetic-editor-session', 'Content-Type': 'application/json' }, body
+        })
+      });
+      assert.equal(response.status, 400, 'malformed JSON must fail before writing');
+      assert.deepEqual(await mainRow(db, 'invalid_json_key'), previous, 'value and version must remain unchanged');
+      assert.equal(await countRows(db, 'invalid_json_key#%'), previousChunkCount);
+      assert.deepEqual((await call(db, onRequestGet, 'GET', 'invalid_json_key')).body.value, value);
+    }
+  }
+});
+
+test('显式 JSON null 仍是合法存储值，与解析失败区分', async (t) => {
+  const { db } = fixture(t);
+  for (const value of [null, { value: null }]) {
+    assert.equal((await call(db, onRequestPut, 'PUT', 'explicit_null_key', value)).status, 200);
+    assert.equal((await call(db, onRequestGet, 'GET', 'explicit_null_key')).body.value, null);
+  }
 });

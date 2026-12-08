@@ -1836,6 +1836,8 @@
   }
 
   function currentFilterScope() {
+    var appScope = callApp('getBatchBoilerFilter');
+    if (appScope === '1' || appScope === '2' || appScope === 'all') return appScope;
     var doc = global.document;
     var select = doc && typeof doc.getElementById === 'function' ? doc.getElementById('dm-batch-boiler') : null;
     var value = select && select.value ? String(select.value) : 'all';
@@ -1844,9 +1846,11 @@
 
   function eventInScope(event, scope) {
     if (!scope || scope === 'all') return true;
-    var code = text(event && event.code).toUpperCase();
-    var boiler = text(event && event.boiler);
-    return boiler === scope || code.indexOf(scope + '-') === 0;
+    var boiler = text(event && event.boiler).trim();
+    if (boiler === '1' || boiler === '2') return boiler === String(scope);
+    var code = normCode(event && (event.code || event.oldCode || event.newCode));
+    var unit = /^([12])G?-/.exec(code);
+    return Boolean(unit && unit[1] === String(scope));
   }
 
   async function executeExport(params) {
@@ -1939,15 +1943,14 @@
   function matchEventFilters(event, filters) {
     var code = normCode(event.code);
     if (filters.code && code.indexOf(normCode(filters.code)) < 0) return false;
-    if (filters.unit && code.indexOf(filters.unit + '-') !== 0) return false;
+    if (filters.unit && !eventInScope(event, filters.unit)) return false;
     if (filters.sys) {
       var sysList = Array.isArray(filters.sys) ? filters.sys : [filters.sys];
       var eventSys = code.split('-')[1] || '';
       if (sysList.indexOf(eventSys) < 0) return false;
     }
     if (filters.zone) {
-      var eventZone = code.split('-')[2] || '';
-      if (eventZone !== filters.zone) return false;
+      if (code.split('-').indexOf(filters.zone) < 0) return false;
     }
     if (filters.type && text(event.type).indexOf(filters.type) < 0) return false;
     if (filters.keyword) {
@@ -1956,9 +1959,13 @@
     }
     if (filters.dateFrom && text(event.date) && text(event.date) < filters.dateFrom) return false;
     if (filters.dateTo && text(event.date) && text(event.date) > filters.dateTo) return false;
-    var thickness = Number(event.thickness);
-    if (filters.maxThickness !== undefined && isFinite(thickness) && thickness >= filters.maxThickness) return false;
-    if (filters.minThickness !== undefined && isFinite(thickness) && thickness <= filters.minThickness) return false;
+    if (filters.maxThickness !== undefined || filters.minThickness !== undefined) {
+      var thicknessText = text(event.thickness).trim();
+      var thickness = Number(thicknessText);
+      if (!thicknessText || !isFinite(thickness)) return false;
+      if (filters.maxThickness !== undefined && thickness >= filters.maxThickness) return false;
+      if (filters.minThickness !== undefined && thickness <= filters.minThickness) return false;
+    }
     return true;
   }
 
@@ -1987,7 +1994,7 @@
     if (dataset === 'replacements') {
       var replacementRows = (snap.replacements || []).filter(function (record) {
         if (filters.code && normCode(record.oldCode).indexOf(normCode(filters.code)) < 0 && normCode(record.newCode).indexOf(normCode(filters.code)) < 0) return false;
-        if (filters.unit && normCode(record.oldCode).indexOf(filters.unit + '-') !== 0) return false;
+        if (filters.unit && !eventInScope(record, filters.unit)) return false;
         if (filters.dateFrom && text(record.date) && text(record.date) < filters.dateFrom) return false;
         if (filters.dateTo && text(record.date) && text(record.date) > filters.dateTo) return false;
         if (filters.keyword) {
@@ -2059,7 +2066,7 @@
     if (dataset === 'warnings') {
       var warningRows = (snap.warnings || []).filter(function (item) {
         if (filters.code && normCode(item.code).indexOf(normCode(filters.code)) < 0) return false;
-        if (filters.unit && text(item.code).indexOf(filters.unit + '-') !== 0) return false;
+        if (filters.unit && !eventInScope(item, filters.unit)) return false;
         if (filters.riskLevel && item.level !== filters.riskLevel) return false;
         return true;
       });
@@ -2078,8 +2085,9 @@
     }
     if (dataset === 'maintenance') {
       var overdueRows = (snap.overdueRows || []).filter(function (row) {
-        if (filters.overdueYears && Number(row.years) < filters.overdueYears) return false;
-        if (filters.neverInspected && row.lastDate) return false;
+        if (filters.overdueYears && row.hasRecord &&
+            (row.yearsSince === null || row.yearsSince === undefined || !isFinite(Number(row.yearsSince)) || Number(row.yearsSince) < filters.overdueYears)) return false;
+        if (filters.neverInspected && (row.hasRecord || row.lastDate)) return false;
         if (filters.unit && text(row.boiler) !== filters.unit) return false;
         if (filters.sys) {
           var list = Array.isArray(filters.sys) ? filters.sys : [filters.sys];
@@ -2097,7 +2105,7 @@
             '管段编码': text(row.code),
             '受热面': text(row.label),
             '上次检查': text(row.lastDate) || '无记录',
-            '距今(年)': row.years === null || row.years === undefined ? '-' : String(row.years),
+            '距今(年)': row.yearsSince === null || row.yearsSince === undefined ? '-' : String(row.yearsSince),
             '建议动作': text(row.action)
           };
         })

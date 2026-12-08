@@ -35,13 +35,13 @@ const ctx = vm.createContext({
 });
 for (const name of [
   'canonicalizeSystemAliases', 'normalizeCodeDirection', 'normalizedTubeCode', 'dmDuplicateKey', 'tubePositionKey', 'sameTubeMeasurement',
-  'isExactInspectionDate', 'tubeEvidenceEvents', 'currentTubeEvents', 'parseTubeCode',
+  'isExactInspectionDate', 'inspectionDateYear', 'tubeEvidenceEvents', 'currentTubeEvents', 'parseTubeCode',
   'matrixRowMatches', 'matchComponentFromCode', 'validateCodeAgainstMatrix', 'validateCodeAgainstRules',
   'extractThicknessData', 'getTubeProfileData', 'matrixExpandCodes', 'matrixRowCount',
   'getGeneratedTubeLedgerRows', 'tubeLocationText', 'isMaintenanceInspectionRecord',
   'collectTubeInspectionRecords', 'getInspectionAsOfDate', 'yearsSinceDate', 'classifyInspectionAging',
   'maintenanceOverdueAction', 'buildMaintenanceOverdueRows', 'robustLinearTrend',
-  'assessPredictionQuality', 'collectAICompositeSignals', 'isRetiredTubeCode',
+  'assessPredictionQuality', 'classifyInspectionFindings', 'collectAICompositeSignals', 'isRetiredTubeCode',
   'getBoilerFromCode', 'normalizeBoiler', 'eventBoiler', 'importLifecycleRows'
 ]) vm.runInContext(functionSource(name), ctx);
 // 12回路分段基准 + 档案页规格材质摘要（getTubeProfileData 依赖）

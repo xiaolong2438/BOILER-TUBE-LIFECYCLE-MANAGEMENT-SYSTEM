@@ -6,19 +6,21 @@ const source = readFileSync(new URL('../assets/app/overtemperature-v1.js', impor
 const parser = readFileSync(new URL('../assets/app/overtemperature-import-v1.js', import.meta.url), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const summary = label => ({ summary: { recordCount: 0 }, byPoint: [], label });
-function setup({ lazy = false } = {}) {
+function setup({ lazy = false, realCore = false } = {}) {
   const elements = new Map(), listeners = {}, calls = [], groups = [], ready = [];
   let active = true, failImport = false;
-  const element = () => ({ innerHTML: '', setAttribute() {}, scrollIntoView() {}, querySelector() { return null; } });
+  const element = () => ({ innerHTML: '', setAttribute() {}, focus() { this.focused = true; }, scrollIntoView() {}, querySelector() { return null; }, querySelectorAll() { return []; } });
   const root = { ...element(), addEventListener(name, fn) { listeners[name] = fn; }, contains() { return true; }, querySelectorAll() { return []; }, querySelector(id) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); } };
   const document = { readyState: 'complete', hidden: false, addEventListener() {}, getElementById(id) { return id === 'ot-app' ? root : id === 'view-overtemperature' ? { classList: { contains: () => active } } : null; } };
   const box = { console, document, URLSearchParams, setTimeout, clearTimeout, localStorage: { getItem() { return null; } }, BTOvertemperatureCore: { MATRIX: [], formatTime: String, parseTime: value => Number(value), resolveConfig() { return null; } }, fetch(url) { return new Promise(resolve => calls.push({ url, finish(data, status = 200) { resolve({ ok: status === 200, status, text: async () => JSON.stringify(data) }); } })); } };
   box.window = box;
   if (lazy) box.BTLazy = { isReady() { return false; }, onReady(group, fn) { ready.push(fn); }, async ensure(group) { groups.push(group); if (failImport) throw new Error('simulated import failure'); vm.runInContext(parser, context); } };
   const context = vm.createContext(box);
+  if (realCore) for (const file of ['assistant-core-v1.js', 'overtemperature-core-v1.js']) vm.runInContext(readFileSync(new URL('../assets/app/' + file, import.meta.url), 'utf8'), context);
   vm.runInContext(source, context);
-  const click = (action, id) => listeners.click({ target: { closest: () => ({ dataset: { action, id } }) } });
-  return { box, calls, groups, ready, elements, click, setImportFailure(value) { failImport = value; }, setActive(value) { active = value; } };
+  const click = (action, id, data) => listeners.click({ target: { closest: () => ({ dataset: { action, id, ...data } }) } });
+  const pick = (id, checked) => listeners.change({ target: { dataset: { timePoint: id }, checked } });
+  return { box, root, calls, groups, ready, elements, click, pick, setImportFailure(value) { failImport = value; }, setActive(value) { active = value; } };
 }
 
 {
@@ -101,4 +103,49 @@ function setup({ lazy = false } = {}) {
   assert.equal(t.elements.get('#ot-content').innerHTML, rendered, 'late records cannot mutate the newer filtered list');
 }
 
-console.log('ok - explicit import activation, startup and refresh deduplication, force and stale response guards');
+{
+  const t = setup({ realCore: true });
+  const report = [];
+  const serialize = value => JSON.parse(JSON.stringify(value));
+  t.box.addOperationalVizToReport = value => report.push(serialize(value));
+  const from = Date.parse('2026-10-01T00:00:00+08:00'), hour = 3600000;
+  const makePoint = (id, start, end) => ({ point: { id, name: '同名测点', unit: '2', tag: id.toUpperCase() }, summary: { durationMs: (end - start) * hour, recordCount: 1, intervals: [{ startAt: from + start * hour, endAt: from + end * hour }] } });
+  const p = makePoint('p', 0, 3), q = makePoint('q', 1, 2);
+  const initial = t.box.BTOvertemperature.refresh();
+  await tick();
+  const data = { summary: { recordCount: 2, intervalRecordCount: 2, intervals: p.summary.intervals }, byPoint: [q, p] };
+  t.calls.find(c => c.url.includes('/summary')).finish(data);
+  t.calls.find(c => c.url.includes('/points')).finish({ items: [], total: 0 });
+  await initial;
+  const content = t.elements.get('#ot-content'), html = content.innerHTML;
+  assert.match(html, /测点超温时长排行[\s\S]*核定超温时段[\s\S]*精确数据与测点备查/);
+  assert.match(html, /ot-rank-row[^>]*data-id="p"[\s\S]*ot-rank-row[^>]*data-id="q"/, 'ranking sorts by effective duration, not API order');
+  assert.match(html, /ot-time-overlap[\s\S]*data-lane="overlap"[\s\S]*2 个不同测点[\s\S]*ot-time-union/);
+  assert.equal((html.match(/<details class="ot-backup" data-backup="\w+">/g) || []).length, 4, 'all backup tables are folded by default');
+  assert.match(html, /data-backup="points"[\s\S]*data-action="pointRecord"[\s\S]*data-action="config"[\s\S]*data-action="editPoint"[\s\S]*data-action="historyPoint"[\s\S]*data-action="next"/);
+  assert.doesNotMatch(html, /ot-point-trend|ot-heatmap/, 'secondary views are not rendered initially');
+
+  await t.click('timelineDetail', undefined, { lane: 'overlap', index: '0' });
+  const detail = t.elements.get('#ot-time-detail');
+  assert.equal(detail.focused, true);
+  assert.match(detail.innerHTML, /2 个不同测点[\s\S]*data-action="timelineParticipant" data-id="0"[\s\S]*data-action="timelineParticipant" data-id="1"/);
+  await t.click('timelineParticipant', '1');
+  assert.match(detail.innerHTML, /2# · P[\s\S]*1:00:00[\s\S]*data-action="timelineSources"/);
+  await t.click('timelineReport');
+  assert.match(report[0].scope, /多测点重叠 1:00:00 · 任一测点覆盖的时间并集 3:00:00/);
+  assert.deepEqual(report[0].rows.slice(0, 2).map(r => r.slice(3)), [['1:00:00', 2], ['3:00:00', '不适用']]);
+  t.pick('q', false);
+  assert.match(t.elements.get('#ot-time-view').innerHTML, /无核定重叠/);
+  await t.click('timelineReport');
+  assert.match(report[1].scope, /对照 1\/2 个测点[\s\S]*多测点重叠 0:00:00/);
+  assert.equal(report[1].rows.some(r => r[0].includes('# · Q')), false);
+
+  for (const [view, expected] of [['month', /月份 × 测点累计趋势[\s\S]*data-action="focusMonthPoint"/], ['year', /年度 × 测点累计趋势[\s\S]*data-action="focusYearPoint"/], ['distribution', /时段分布[\s\S]*不进入点位累计/], ['overview', /测点超温时长排行[\s\S]*无核定重叠/]]) {
+    await t.click('analysisView', view);
+    assert.match(t.elements.get('#ot-analysis-view').innerHTML, expected);
+    assert.equal(content.innerHTML, html, 'switching the chart does not replace the backup table DOM');
+  }
+  assert.equal(t.calls.length, 2, 'chart switching and comparison selections do not request new data');
+}
+
+console.log('ok - import activation, refresh guards, chart priority, folded management, secondary views, and shared overlap evidence');

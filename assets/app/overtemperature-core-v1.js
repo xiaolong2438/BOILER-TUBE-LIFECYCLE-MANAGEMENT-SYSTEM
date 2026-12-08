@@ -526,7 +526,9 @@
     options = object(options) ? options : {};
     configs = Array.isArray(configs) ? configs : [];
     var nowAt = parseTime(options.now === undefined ? Date.now() : options.now);
-    var all = (Array.isArray(records) ? records : []).filter(function (r) {
+    // Resolve corrections and voids first, as summarize/bandSummary do. An old
+    // active revision must not survive its newer void or set an obsolete origin.
+    var all = latestRecords(records).filter(function (r) {
       return object(r) && r.status === 'active' && (!point || r.pointId === point.id);
     });
     var starts = all.map(function (r) { return parseTime(r.startAt); }).filter(finite);

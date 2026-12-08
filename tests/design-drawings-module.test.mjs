@@ -39,7 +39,7 @@ assert.match(js, /renderDesignDrawings\(\);/, "INIT 应渲染图纸模块");
 const uploadFn = js.slice(js.indexOf("async function handleDrawingUpload"), js.indexOf("async function deleteDesignDrawing"));
 assert.match(uploadFn, /canManageTubeData\(\)/);
 assert.match(uploadFn, /当前权限为只读，不能上传图纸/);
-assert.match(uploadFn, /cloudStorageWrite\(drawingContentKey\(id\), data\)/, "先写内容键");
+assert.match(uploadFn, /cloudStorageWrite\(drawingContentKey\(id\), data, \{ baseUpdatedAt: null \}\)/, "先条件写内容键");
 assert.match(uploadFn, /const persisted = await persistDrawingMeta\(\)/, "再等待元数据云端确认");
 assert.match(uploadFn, /if \(!persisted\.ok\)[\s\S]*?云端保存未确认/, "元数据未确认不得报告上传成功");
 const deleteFn = js.slice(js.indexOf("async function deleteDesignDrawing"), js.indexOf("function drawingSurfaceLabel"));
@@ -96,7 +96,7 @@ assert.match(js, /function drawingThumbKey\(id\)/);
 assert.match(js, /function buildDrawingThumbnail\(data\)/, "上传时用 canvas 生成缩略图");
 assert.match(js, /async function ensureDrawingThumbnail\(id\)/, "卡片按需拉缩略图");
 assert.match(js, /async function storeDrawingThumbnail\(id, data\)/);
-assert.match(js, /cloudStorageWrite\(drawingThumbKey\(id\), thumb\)/, "缩略图写回云端供其他电脑使用");
+assert.match(js, /cloudStorageWrite\(drawingThumbKey\(id\), thumb, \{ baseUpdatedAt: null \}\)/, "缩略图条件写回云端供其他电脑使用");
 assert.match(js, /if \(meta && meta\.fileType === 'pdf'\) \{ drawingThumbFallback/, "PDF 卡片直接给图标，不下载内容");
 assert.match(js, /releaseDrawingThumbnail\(id\)/, "删除图纸时清理缩略图");
 assert.match(js, /async function cloudStorageProbe\(key\)/, "同步前只探存在性，不下整份原图");
@@ -326,7 +326,7 @@ for (const [sys, name, first, last, spec, material] of [
 }
 
 // 云端启动同步：元数据/内容分离后只拉元数据；旧格式内容逐张迁移
-assert.match(js, /cloudStorageRequest\(DESIGN_DRAWINGS_META_KEY\)/, "bootstrap 应先拉取图纸元数据键");
+assert.match(js, /readCurrentCloudSnapshot\(DESIGN_DRAWINGS_META_KEY\)/, "bootstrap 应读取并核对图纸元数据快照");
 assert.match(js, /await syncDesignDrawingsFromCloud\(remoteDrawingMeta, remoteLegacyDrawings\)/, "bootstrap 应等待元数据同步");
 assert.match(js, /remoteDrawingMeta\?\.found === false[\s\S]*?cloudStorageRequest\(DESIGN_DRAWINGS_KEY\)/, "仅元数据缺失时才读取旧键");
 assert.match(js, /图纸元数据已排队同步云端/, "本机配额不足时只提示元数据排队，不再假称内容已存云端");
@@ -335,8 +335,19 @@ const normalizeFn = js.slice(js.indexOf("function normalizeDrawingMeta"), js.ind
 const contentKeyFn = js.slice(js.indexOf("function drawingContentKey"), js.indexOf("async function ensureDrawingContent"));
 const syncFn = js.slice(js.indexOf("async function syncDesignDrawingsFromCloud"), js.indexOf("async function loadAuthSession"));
 
-function makeSyncContext(localDrawings = [], legacy = null) {
+function syncDependency(name) {
+  const start = js.search(new RegExp('(?:async )?function ' + name + '\\('));
+  assert.ok(start >= 0, 'missing sync dependency ' + name);
+  const rest = js.slice(start);
+  const first = rest.split('\n')[0];
+  return first.trimEnd().endsWith('}') ? first : rest.slice(0, /^}/m.exec(rest).index + 1);
+}
+
+function makeSyncContext(localDrawings = [], legacy = null, baseline) {
   const calls = { content: [], meta: [], saved: [], removed: [], toasts: [] };
+  const store = new Map();
+  const contents = new Map();
+  let remoteSnapshot;
   const ctx = vm.createContext({
     console,
     DESIGN_DRAWINGS_KEY: 'boiler_design_drawings',
@@ -344,24 +355,42 @@ function makeSyncContext(localDrawings = [], legacy = null) {
     DRAWING_CONTENT_PREFIX: 'boiler_drawing_content:',
     DRAWING_ID_RE: /^[A-Za-z0-9_-]{1,64}$/,
     DRAWING_DATA_RE: /^data:(image\/(?:png|jpeg|jpg|webp)|application\/pdf);base64,[A-Za-z0-9+/=\s]+$/,
+    cloudRevisions: new Map(), cloudBaselines: new Map(), cloudMergeConflicts: new Map(),
+    CLOUD_CONFLICT_KEYS: new Set(['boiler_design_drawings_meta']),
     var_designDrawings: null,
-    cloudStorageWrite: async (key, value) => { calls.content.push({ key, length: String(value).length }); return { ok: true }; },
+    cloudStorageRequest: async key => key === 'boiler_design_drawings_meta' ? remoteSnapshot
+      : contents.has(key) ? { found: true, value: contents.get(key) } : { found: false },
+    cloudStorageWrite: async (key, value, options) => {
+      assert.deepEqual(JSON.parse(JSON.stringify(options)), { baseUpdatedAt: null }, '迁移内容必须条件创建');
+      if(contents.has(key)) return { ok: false, conflict: true };
+      calls.content.push({ key, length: String(value).length }); contents.set(key, value);
+      return { ok: true };
+    },
     persistDrawingMeta: async options => {
       calls.meta.push({ options });
       calls.saved.push({ k: 'boiler_design_drawings_meta', v: JSON.stringify(vm.runInContext('designDrawings', ctx)) });
       return { ok: true };
     },
     localStorage: {
-      setItem: (k, v) => calls.saved.push({ k, v }),
-      removeItem: k => calls.removed.push(k)
+      getItem: k => store.get(k) ?? null,
+      setItem: (k, v) => { store.set(k, String(v)); calls.saved.push({ k, v }); },
+      removeItem: k => { store.delete(k); calls.removed.push(k); }
     },
     renderDesignDrawings: () => {},
     showToast: msg => calls.toasts.push(String(msg))
   });
   vm.runInContext(`var designDrawings = ${JSON.stringify(localDrawings)}; var legacyLocalDrawings = ${JSON.stringify(legacy)};`, ctx);
-  vm.runInContext(normalizeFn + '\n' + contentKeyFn + '\n' + syncFn, ctx);
-  const run = (remoteMeta, remoteLegacy) => vm.runInContext(
-    `syncDesignDrawingsFromCloud(${JSON.stringify(remoteMeta)}, ${JSON.stringify(remoteLegacy)})`, ctx);
+  vm.runInContext(normalizeFn + '\n' + contentKeyFn + '\n' + ['cloudValuesEqual', 'validCloudValue', 'readCloudBaseline',
+    'rememberCloudBaseline', 'mergeCloudSnapshots', 'recordCloudMergeConflict', 'readCurrentCloudSnapshot'].map(syncDependency).join('\n') + '\n' + syncFn, ctx);
+  if(baseline !== undefined) {
+    ctx.rememberCloudBaseline('boiler_design_drawings_meta', baseline, 'known-baseline');
+    ctx.cloudRevisions.set('boiler_design_drawings_meta', 'known-baseline');
+    calls.saved.length = 0;
+  }
+  const run = (remoteMeta, remoteLegacy) => {
+    remoteSnapshot = remoteMeta;
+    return vm.runInContext(`syncDesignDrawingsFromCloud(${JSON.stringify(remoteMeta)}, ${JSON.stringify(remoteLegacy)})`, ctx);
+  };
   const drawings = () => JSON.parse(vm.runInContext('JSON.stringify(designDrawings)', ctx));
   return { ctx, calls, run, drawings };
 }
@@ -376,7 +405,7 @@ await (async () => {
   await emptyLocal.run({ found: true, value: [remoteA, remoteB], updatedAt: '2026-11-16T00:00:00Z' }, null);
   assert.deepEqual(emptyLocal.drawings().map(d => d.id), ['a', 'b']);
   assert.equal(emptyLocal.calls.meta.length, 0, '纯载入不应回推云端');
-  assert.equal(emptyLocal.calls.saved.length, 1, '应写入本机元数据');
+  assert.equal(emptyLocal.calls.saved.filter(item => item.k === 'boiler_design_drawings_meta').length, 1, '应写入本机元数据');
   assert.match(emptyLocal.calls.toasts[0], /云端新增 2 张/);
   assert.equal(emptyLocal.drawings().find(d => d.id === 'a').data, undefined, '元数据不得包含 base64 内容');
 
@@ -387,11 +416,18 @@ await (async () => {
   assert.equal(bothSides.calls.meta.length, 1, '本机独有图纸应回推元数据');
   assert.match(bothSides.calls.toasts[0], /云端新增 2 张.*本机 1 张已补推/);
 
-  // 同 id 以本机为准
-  const renamed = makeSyncContext([localA]);
+  // 有已确认基线，只有本机改名时保留该明确修改
+  const renamed = makeSyncContext([localA], null, [remoteA]);
   await renamed.run({ found: true, value: [remoteA, remoteB] }, null);
   assert.equal(renamed.drawings().find(d => d.id === 'a').name, '本机改名A');
   assert.equal(renamed.drawings().length, 2);
+
+  // 没有共同基线的同 ID 分歧不能继续沿用本机优先，否则会覆盖远端真实修改。
+  const unknownRename = makeSyncContext([localA]);
+  await unknownRename.run({ found: true, value: [remoteA, remoteB] }, null);
+  assert.equal(unknownRename.calls.meta.length, 0);
+  assert.deepEqual(unknownRename.drawings(), [localA]);
+  assert.ok(unknownRename.calls.toasts.some(message => /冲突/.test(message)));
 
   // 云端缺元数据：把本机存量推上去
   const cloudMissing = makeSyncContext([localX]);

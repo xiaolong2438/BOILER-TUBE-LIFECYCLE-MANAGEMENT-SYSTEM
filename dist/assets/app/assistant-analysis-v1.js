@@ -1994,27 +1994,147 @@
     return out;
   }
 
-  /* 结论里出现的数字必须能在「指标 / 序列 / 规则基线」里找到，否则视为编造 */
-  function collectEvidenceNumbers(payload, baseInsights) {
-    var set = {};
-    function addValue(value) {
-      var n = num(value);
-      if (n === null) return;
-      [0, 1, 2].forEach(function (d) { set[n.toFixed(d)] = true; });
-      set[String(Math.round(n))] = true;
-      if (Math.abs(n) > 0 && Math.abs(n) < 1) {
-        [0, 1].forEach(function (d) { set[(n * 100).toFixed(d)] = true; });
+  /* Numeric consistency is deliberately narrower than factual verification:
+     match every checkable value together with its unit, never rounded integer
+     aliases. Identifier digits are not measurements. These facts retain the
+     aggregate source and analysis scope; they do not establish causality or
+     prove that the model attached a value to the correct physical object. */
+  function metricUnit(metric) {
+    return metric === 'thickness' ? 'mm' : metric === 'hardness' ? 'HB' :
+      metric === 'count' || metric === 'replacements' ? 'count' : '';
+  }
+  function nearbyUnit(context) {
+    var rules = [
+      [/壁厚|厚度|减薄|增厚|裕量/g, 'mm'], [/硬度/g, 'HB'],
+      [/温度|壁温|汽温|烟温|限温/g, 'degC'], [/压力|应力/g, 'MPa'],
+      [/置信度|概率|占比|百分比|减薄率|增长率|下降率/g, 'ratio'],
+      [/相关系数/g, 'coefficient'], [/样本|记录数|事件数|次数|数量|管段|测点|受热面|时间段|月份|类别|组数/g, 'count']
+    ];
+    var selected = '', latest = -1;
+    rules.forEach(function (rule) {
+      var match;
+      rule[0].lastIndex = 0;
+      while ((match = rule[0].exec(context))) {
+        if (match.index >= latest) { latest = match.index; selected = rule[1]; }
       }
+    });
+    return selected;
+  }
+  function readUnit(tail) {
+    var units = [
+      [/^(?:%|％)/, 'ratio', 0.01],
+      [/^(?:摄氏度|℃|°\s*c)/i, 'degC', 1], [/^(?:华氏度|℉|°\s*f)/i, 'degF', 1],
+      [/^(?:mpa|兆帕)(?![a-z])/i, 'MPa', 1], [/^(?:kpa|千帕)(?![a-z])/i, 'MPa', 0.001],
+      [/^(?:pa|帕斯卡)(?![a-z])/i, 'MPa', 0.000001],
+      [/^(?:hbw|hbs|hb)(?![a-z])/i, 'HB', 1],
+      [/^hv(?![a-z])/i, 'HV', 1], [/^hrc(?![a-z])/i, 'HRC', 1],
+      [/^(?:毫米|mm)(?![a-z])/i, 'mm', 1], [/^(?:厘米|cm)(?![a-z])/i, 'mm', 10],
+      [/^(?:微米|μm|um)(?![a-z])/i, 'mm', 0.001],
+      [/^(?:纳米|nm)(?![a-z])/i, 'mm', 0.000001],
+      [/^(?:英寸|inches|inch|in)(?![a-z])/i, 'mm', 25.4],
+      [/^(?:m³|m3|立方米)(?![a-z])/i, 'm3', 1],
+      [/^(?:米|m)(?![a-z0-9])/i, 'mm', 1000],
+      [/^(?:小时|hours?|hrs?|h)(?![a-z])/i, 'h', 1],
+      [/^(?:分钟|min(?:ute)?s?)(?![a-z])/i, 'h', 1 / 60],
+      [/^(?:秒钟?|s)(?![a-z])/i, 'h', 1 / 3600],
+      [/^(?:天|日|days?)(?![a-z])/i, 'h', 24],
+      [/^(?:个月|月)/, 'month', 1], [/^(?:年|years?|yrs?)(?![a-z])/i, 'year', 1],
+      [/^(?:kg|千克|公斤)(?![a-z])/i, 'kg', 1], [/^(?:吨|t)(?![a-z/])/i, 'kg', 1000],
+      [/^(?:号(?:机组|炉|机)|#)/, 'boiler', 1],
+      [/^(?:根|条|个|次|组|片|台|处|项|点)/, 'count', 1], [/^(?:名|位)/, 'ordinal', 1]
+    ];
+    for (var i = 0; i < units.length; i += 1) {
+      var match = units[i][0].exec(tail);
+      if (match) return { unit:units[i][1], scale:units[i][2], length:match[0].length };
     }
-    toArray(payload.metrics).forEach(function (metric) { addValue(metric && metric.value); });
-    toArray(payload.series).forEach(function (item) {
-      toArray(item && item.values).forEach(addValue);
+    var unsupported = /^([a-zμ°][a-z0-9μ°²³/·^-]*)/i.exec(tail);
+    return unsupported ? { unit:'unsupported:' + unsupported[1].toLowerCase(), scale:1, length:unsupported[0].length } : null;
+  }
+  function numericFactsFromText(source, options) {
+    options = options || {};
+    var raw = String(source === null || source === undefined ? '' : source)
+      .replace(/[０-９]/g, function (ch) { return String.fromCharCode(ch.charCodeAt(0) - 0xFEE0); })
+      .replace(/．/g, '.').replace(/[−﹣－]/g, '-');
+    var facts = [], dates = [];
+    var clean = raw.replace(/[12]G-(?:SLB|GZRQ|GGRQ|PSGRQ|HPGRQ|DPGRQ|DGRQ|DZRQ|SMQ)-(?:GQ|WB|SG|LHD|RSQ)-[^\s，,。；;）)]+/gi,
+      function (code) { return ' '.repeat(code.length); });
+    clean = clean.replace(/\b(?:19|20|21)\d{2}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?\b/g, function (date, offset) {
+      dates.push({ value:date, unit:'calendarDate', token:date, offset:offset });
+      return ' '.repeat(date.length);
     });
-    toArray(baseInsights).forEach(function (line) {
-      String(line).replace(/-?\d+(?:\.\d+)?/g, function (token) { addValue(token); return token; });
+    // Unsupported written numerals must not disappear and let an unrelated
+    // Arabic measurement validate the sentence. Exact written forms may match.
+    clean.replace(/(?:百分之)?[负零〇一二两三四五六七八九十百千万亿点]+/g, function (token, offset) {
+      var percent = token.indexOf('百分之') === 0;
+      var unit = percent ? { unit:'ratio' } : readUnit(clean.slice(offset + token.length).replace(/^\s+/, ''));
+      if (unit) facts.push({ value:'written:' + token, unit:unit.unit, token:token, offset:offset });
+      return token;
     });
-    addValue(payload.sampleSize);
-    return set;
+    var pattern = /[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/g;
+    var match;
+    while ((match = pattern.exec(clean))) {
+      var token = match[0], value = Number(token.replace(/,/g, ''));
+      if (!Number.isFinite(value)) continue;
+      var before = clean.slice(0, match.index), tail = clean.slice(pattern.lastIndex).replace(/^\s+/, '');
+      var clause = before.split(/[，,。；;\n]/).pop().slice(-48);
+      var explicit = readUnit(tail);
+      if (/(?:^|[^a-z])(?:[LRFBDUQWJPT]|TP)$/i.test(before) && !explicit) continue;
+      // Markdown/list numbering and identifiers such as L012/F003/P50 are not evidence.
+      if (!clause.trim() && /^[.)、]/.test(tail) && !explicit) continue;
+      var unit = explicit ? explicit.unit : nearbyUnit(clause) || nearbyUnit(options.label || '') || options.defaultUnit || '';
+      if (/第\s*$/.test(before) && (!explicit || explicit.unit === 'ordinal' || explicit.unit === 'count')) unit = 'ordinal';
+      if (value >= 1900 && value <= 2199 && (unit === 'year' || !unit && /年份|触阈|投产|投运|起算|截至/.test(clause + (options.label || '')))) unit = 'calendarYear';
+      var scale = explicit ? explicit.scale : 1;
+      var afterUnit = explicit ? tail.slice(explicit.length) : '';
+      var denominator = /^\s*(?:\/|每)\s*(年|y(?:ear)?s?|a|月|months?|小时|hours?|h|天|days?|d|分钟|min|秒|s)(?![a-z])/i.exec(afterUnit);
+      if (denominator && explicit && unit !== 'count' && unit !== 'ordinal' && unit !== 'boiler') {
+        var period = denominator[1].toLowerCase();
+        unit += /^(?:年|years?|ys?|a)$/.test(period) ? '/year' : /^(?:月|months?)$/.test(period) ? '/month' : /^(?:小时|hours?|h)$/.test(period) ? '/h' : /^(?:天|days?|d)$/.test(period) ? '/day' : /^(?:分钟|min)$/.test(period) ? '/min' : '/s';
+      } else if (explicit && /^\s*(?:\/|每)/.test(afterUnit)) unit += '/unsupported:' + afterUnit.trim().split(/[，,。；;\s]/)[0];
+      else if (unit === 'mm' && /年化|年均|每年|年减薄/.test(clause)) unit = 'mm/year';
+      facts.push({ value:value * scale, unit:unit, token:token, offset:match.index });
+    }
+    return dates.concat(facts).sort(function (a, b) { return a.offset - b.offset; });
+  }
+  function sameNumericFact(claim, fact) {
+    if (claim.unit !== fact.unit) return false;
+    if (typeof claim.value === 'string' || typeof fact.value === 'string') return claim.value === fact.value;
+    return Math.abs(claim.value - fact.value) <= Number.EPSILON * 16 * Math.max(1, Math.abs(claim.value), Math.abs(fact.value));
+  }
+  function evidenceFacts(evidence) {
+    if (Array.isArray(evidence)) return evidence;
+    if (evidence && Array.isArray(evidence.facts)) return evidence.facts;
+    // Legacy scalar dictionaries remain readable, but cannot assert physical
+    // units or turn an unrelated count into a temperature/thickness/lifetime.
+    return Object.keys(evidence || {}).filter(function (key) { return evidence[key] === true && Number.isFinite(Number(key)); })
+      .map(function (key) { return { value:Number(key), unit:'' }; });
+  }
+  function numericCheck(line, evidence) {
+    var claims = numericFactsFromText(line), facts = evidenceFacts(evidence);
+    return { claims:claims, unmatched:claims.filter(function (claim) {
+      return !facts.some(function (fact) { return sameNumericFact(claim, fact); });
+    }) };
+  }
+  function collectEvidenceFacts(payload, baseInsights) {
+    var facts = [];
+    function add(source, id, label, defaultUnit) {
+      numericFactsFromText(source, { label:label, defaultUnit:defaultUnit }).forEach(function (fact, index) {
+        facts.push({ id:id + ':' + index, value:fact.value, unit:fact.unit, label:label || '', scopeId:'analysis' });
+        if (fact.unit === 'calendarDate') facts.push({ id:id + ':' + index + ':year', value:Number(fact.value.slice(0, 4)), unit:'calendarYear', scopeId:'analysis' });
+      });
+    }
+    var defaultUnit = metricUnit(payload.rule.metric);
+    toArray(payload.metrics).forEach(function (metric, index) { add(metric.value, 'metric:' + index, metric.label, ''); });
+    toArray(payload.series).forEach(function (item, seriesIndex) {
+      toArray(item.values).forEach(function (value, index) { if (value !== null) add(value, 'series:' + seriesIndex + ':' + index, item.name, item.unit || defaultUnit); });
+    });
+    toArray(baseInsights).forEach(function (line, index) { add(line, 'insight:' + index, '', ''); });
+    add(payload.sampleSize, 'sampleSize', '样本数', 'count');
+    if (/^[12]$/.test(payload.scope.unit)) add(payload.scope.unit + '号炉', 'scope:unit', '', '');
+    [payload.scope.dateFrom, payload.scope.dateTo].concat(toArray(payload.categories)).forEach(function (value, index) {
+      if (typeof value === 'string' && /^(?:19|20|21)\d{2}(?:-\d{2}){0,2}$/.test(value)) add(/^\d{4}$/.test(value) ? value + '年' : value, 'calendar:' + index, '', '');
+    });
+    return facts;
   }
 
   /* 证据包：只含聚合结果，不含任何原始行 */
@@ -2060,13 +2180,18 @@
         payload.series = toArray(chart.series).slice(0, 3).map(function (item) {
           return {
             name: maskPii(item.name),
+            unit: metricUnit(spec.metric),
             values: subsample(toArray(item.values), MAX_EVIDENCE_POINTS).map(round2)
           };
         });
         payload.categories = categories;
       }
     }
-    return { payload: payload, numbers: collectEvidenceNumbers(payload, result.insights) };
+    var facts = collectEvidenceFacts(payload, payload.insights);
+    var numbers = {};
+    facts.forEach(function (fact) { numbers[String(fact.value)] = true; });
+    return { payload: payload, numbers: numbers, facts:facts, scope:payload.scope,
+      validationBoundary:'numeric_value_unit_and_supplied_scope_not_object_or_causality_proof' };
   }
 
   function buildAnalysisMessages(evidence) {
@@ -2076,7 +2201,7 @@
       '只输出严格 JSON，不要 Markdown 代码块，不要任何解释性文字。',
       '输出结构：{"spec":{"kind":"...","metric":"...","dimension":"...","chartType":"..."},"title":"...","insights":["..."],"risk":"high|medium|low","advice":"..."}',
       '硬性规则：',
-      '1) 只能使用用户消息 JSON 中出现的数字，严禁编造或外推任何数值；每条 insights 至少包含一个该 JSON 里出现过的数字。',
+      '1) 只能使用用户消息 JSON 中出现的数字，严禁编造或外推任何数值；每条 insights 至少包含一个有依据的数字，且每一个数值都须保持原单位、对象和时间范围。管码/序号里的数字不是测量证据，不得将样本数当作壁厚或寿命；百分比不能与普通小数任意互换。',
       '2) insights 给 3~5 条，中文，每条 20~60 字，必须说清「哪个对象、变化多少、影响什么」，不要写「建议持续关注」这类空话。',
       '3) 不要输出管段编码、人名或文件路径，用「该管段」「高壁厚组」等描述代替。',
       '4) 若规则引擎给出的 kind 已经合适，spec 可省略；只有确实更合适时才改口径，且取值必须来自 allowed 列表。',
@@ -2095,16 +2220,9 @@
     return text;
   }
 
-  function isGrounded(line, numbers) {
-    var hits = 0;
-    String(line).replace(/-?\d+(?:\.\d+)?/g, function (token) {
-      var n = num(token);
-      if (n === null) return token;
-      if (numbers[n.toFixed(0)] || numbers[n.toFixed(1)] || numbers[n.toFixed(2)] ||
-        numbers[String(Math.round(n))] || numbers[(n * 100).toFixed(0)] || numbers[(n * 100).toFixed(1)]) hits += 1;
-      return token;
-    });
-    return hits > 0;
+  function isGrounded(line, evidence) {
+    var check = numericCheck(line, evidence);
+    return check.claims.length > 0 && check.unmatched.length === 0;
   }
 
   function sanitizeSpecPatch(patch) {
@@ -2119,7 +2237,7 @@
 
   /* 校验模型输出：解析、过滤无依据结论、白名单校验口径 */
   function parseModelAnalysis(rawText, evidence) {
-    var numbers = evidence && evidence.numbers ? evidence.numbers : {};
+    var facts = evidence && evidence.facts ? evidence : evidence && evidence.numbers ? evidence.numbers : {};
     var jsonText = stripCodeFence(rawText);
     if (!jsonText) return { ok: false, reason: '模型返回为空' };
     var parsed = null;
@@ -2137,7 +2255,7 @@
         .replace(/\s+/g, ' ').trim();
       if (!line) continue;
       if (line.length > 180) line = line.slice(0, 180) + '…';
-      if (!isGrounded(line, numbers)) { dropped += 1; continue; }
+      if (!isGrounded(line, facts)) { dropped += 1; continue; }
       kept.push(line);
     }
     var result = {
@@ -2145,10 +2263,17 @@
       insights: kept,
       dropped: dropped,
       specPatch: sanitizeSpecPatch(parsed.spec),
-      title: parsed.title ? String(parsed.title).replace(/\s+/g, ' ').trim().slice(0, 24) : '',
+      title: '',
       risk: parsed.risk === 'high' || parsed.risk === 'medium' || parsed.risk === 'low' ? parsed.risk : '',
-      advice: parsed.advice ? String(parsed.advice).replace(/\s+/g, ' ').trim().slice(0, 140) : ''
+      advice: '',
+      validationBoundary:'numeric_consistency_only'
     };
+    // Qualitative titles/advice remain usable. A valid insight must not provide
+    // cover for fabricated numbers hidden in another displayed field.
+    ['title', 'advice'].forEach(function (key) {
+      var text = parsed[key] ? String(parsed[key]).replace(/\s+/g, ' ').trim() : '';
+      if (!numericCheck(text, facts).unmatched.length) result[key] = text.slice(0, key === 'title' ? 24 : 140);
+    });
     if (!result.ok) result.reason = dropped ? '模型给出的结论都没有引用给定向数据，已全部过滤' : '模型没有给出可用结论';
     return result;
   }
@@ -2190,56 +2315,40 @@
 
   function collectNumbersFromText(source) {
     var set = {};
-    var count = 0;
-    String(source === null || source === undefined ? '' : source).replace(/-?\d+(?:\.\d+)?/g, function (token) {
-      var n = num(token);
-      if (n === null) return token;
-      [0, 1, 2].forEach(function (d) { set[n.toFixed(d)] = true; });
-      set[String(Math.round(n))] = true;
-      if (Math.abs(n) > 0 && Math.abs(n) < 1) {
-        [0, 1, 2].forEach(function (d) { set[(n * 100).toFixed(d)] = true; });
-      }
-      count += 1;
-      return token;
+    var facts = numericFactsFromText(source);
+    facts.slice().forEach(function (fact) {
+      set[String(fact.value)] = true;
+      if (fact.unit === 'calendarDate') facts.push({ value:Number(fact.value.slice(0, 4)), unit:'calendarYear' });
     });
-    return { set: set, count: count };
-  }
-
-  /* 年份不是「数据主张」，避免 2026 这类无意义告警 */
-  function allowYears(set) {
-    for (var year = 1900; year <= 2100; year += 1) set[String(year)] = true;
-    return set;
+    return { set: set, count: facts.filter(function (fact) { return fact.unit !== 'calendarYear' && fact.unit !== 'calendarDate'; }).length, facts:facts };
   }
 
   /* 只有「带小数」或「带计量单位」的数字才算数据主张；
      建议里的「2 根」「12 根」这类数量不报，避免提示被习惯性忽略。 */
-  var CLAIM_UNIT_RE = /^(?:mm|毫米|hb|%|％|℃|°c|mpa|kpa|t\/h|t·h|小时|分钟|个月|吨|kg|m3|m³|年)/i;
-
   function auditNumericClaims(reportText, evidenceText) {
     var evidence = collectNumbersFromText(evidenceText);
-    if (evidence.count < AUDIT_MIN_EVIDENCE_NUMBERS) {
-      return { ok: true, skipped: true, count: 0, examples: [], evidenceCount: evidence.count };
-    }
-    var allowed = allowYears(evidence.set);
     var flagged = [];
-    var text = String(reportText === null || reportText === undefined ? '' : reportText);
-    text.replace(/-?\d+(?:\.\d+)?/g, function (token, offset) {
-      var n = num(token);
-      if (n === null) return token;
-      var tail = text.slice(offset + token.length, offset + token.length + 4).trim().toLowerCase();
-      var isClaim = token.indexOf('.') >= 0 || CLAIM_UNIT_RE.test(tail);
-      if (!isClaim) return token;
-      var grounded = allowed[n.toFixed(0)] || allowed[n.toFixed(1)] || allowed[n.toFixed(2)] ||
-        allowed[String(Math.round(n))] || allowed[(n * 100).toFixed(0)] || allowed[(n * 100).toFixed(1)];
-      if (!grounded && flagged.indexOf(token) < 0) flagged.push(token);
-      return token;
+    var claims = numericFactsFromText(reportText).filter(function (claim) {
+      // Preserve the existing report contract: pure recommendation quantities
+      // (e.g. inspect 12 tubes) are not measured-value claims. Insight cards use
+      // the stricter all-numbers path in isGrounded instead.
+      return claim.unit !== 'ordinal' && claim.unit !== 'count' && (claim.unit !== '' || /[.eE]/.test(claim.token));
     });
+    claims.forEach(function (claim) {
+      if (!evidence.facts.some(function (fact) { return sameNumericFact(claim, fact); }) && flagged.indexOf(claim.token) < 0) flagged.push(claim.token);
+    });
+    var enough = evidence.count >= AUDIT_MIN_EVIDENCE_NUMBERS;
+    var status = !claims.length ? 'not_applicable' : !enough ? 'unknown' : flagged.length ? 'failed' : 'passed';
     return {
-      ok: flagged.length === 0,
-      skipped: false,
+      ok: status === 'passed',
+      status: status,
+      skipped: status === 'unknown' || status === 'not_applicable',
       count: flagged.length,
       examples: flagged.slice(0, 5),
-      evidenceCount: evidence.count
+      evidenceCount: evidence.count,
+      claimCount: claims.length,
+      reason: !claims.length ? 'no_numeric_claims' : !enough ? 'insufficient_evidence' : '',
+      validationBoundary:'numeric_value_and_unit_consistency_not_object_or_causality_proof'
     };
   }
 
