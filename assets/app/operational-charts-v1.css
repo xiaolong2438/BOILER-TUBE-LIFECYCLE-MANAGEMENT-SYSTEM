@@ -1,3 +1,18 @@
+/* 通用线性 SVG 按钮图标 */
+.btn-ico {
+  width: 14px;
+  height: 14px;
+  display: inline-block;
+  vertical-align: -2px;
+  margin-right: 4px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+
 /* 通用可视化容器、首页 SVG 覆盖图、材料库存图与高级折叠备查区 */
 .analysis-disclosure {
   border-radius: 12px;

@@ -41,6 +41,7 @@
 <link rel="stylesheet" href="assets/app/workload-viz-v1.css">
 <link rel="stylesheet" href="assets/app/tube-viz-v1.css">
 <link rel="stylesheet" href="assets/app/operational-charts-v1.css">
+<link rel="stylesheet" href="assets/app/spatial-map-v1.css">
 </head>
 <body>
 <script>try{if(localStorage.getItem('blcms-rail-collapsed')==='1')document.body.classList.add('rail-collapsed');}catch(e){}</script>
@@ -289,7 +290,7 @@
       </div>
     </div>
     <div class="card">
-      <div class="card-title">交互式编码生成 <button class="btn btn-outline" style="float:right; padding:4px 12px; font-size:12px;" onclick="openDrawingsForSys(document.getElementById('f-system')?.value || '')">📄 设计图纸</button></div>
+      <div class="card-title">交互式编码生成 <button class="btn btn-outline" style="float:right; padding:4px 12px; font-size:12px;" onclick="openDrawingsForSys(document.getElementById('f-system')?.value || '')"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg> 设计图纸</button></div>
       <div class="form-grid">
         <div class="form-group"><label>[1] 机组</label><select id="f-boiler"><option value="1G">1号机组</option><option value="2G">2号机组</option></select></div>
         <div class="form-group"><label>[2] 系统代码</label><select id="f-system"></select></div>
@@ -300,7 +301,7 @@
         <div class="label">GENERATED CODE</div>
         <div class="code" id="codeOut">1G-SLB-WB-F000-R015-Q</div>
         <div id="codeDesc" style="margin-top:15px; font-size:12px; color:var(--text-dim);"></div>
-        <button class="btn" style="margin-top:15px;" onclick="copyCode()">📋 复制编码</button>
+        <button class="btn" style="margin-top:15px;" onclick="copyCode()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> 复制编码</button>
       </div>
     </div>
   </section>
@@ -341,7 +342,7 @@
           </select>
         </div>
         <div class="form-group" style="display:flex; align-items:flex-end;">
-          <button class="btn btn-ai" style="width:100%" onclick="runAIAnalysis()">🚀 读取本地数据并调用大模型</button>
+          <button class="btn btn-ai" style="width:100%" onclick="runAIAnalysis()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.2 6.2L20.5 11l-6.3 1.8L12 19l-2.2-6.2L3.5 11l6.3-1.8z"/></svg> 读取本地数据并调用大模型</button>
         </div>
       </div>
     </div>
@@ -472,8 +473,8 @@
     <details class="card analysis-disclosure">
       <summary>A/C/C 停炉安排（计划）</summary>
       <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:15px;">
-        <button class="btn btn-outline" onclick="exportMaintenancePlanCSV()">📋 导出CSV清单（A/C/C检修计划）</button>
-        <button class="btn btn-outline" onclick="exportMaintenancePlanToXLSX()">📊 导出Excel报告（多工作表）</button>
+        <button class="btn btn-outline" onclick="exportMaintenancePlanCSV()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3"/></svg> 导出CSV清单（A/C/C检修计划）</button>
+        <button class="btn btn-outline" onclick="exportMaintenancePlanToXLSX()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/></svg> 导出Excel报告（多工作表）</button>
       </div>
       <div class="table-wrap">
         <table>
@@ -511,10 +512,10 @@
     <div class="card">
       <div class="card-title">材料库数据维护与报告导出</div>
       <div style="display:flex; gap:10px; flex-wrap:wrap;">
-        <button class="btn" onclick="downloadMaterialCSVTemplate()">📄 下载材料库 CSV 模板</button>
-        <button class="btn btn-outline" onclick="exportMaterialCSV()">📥 导出材料库 CSV</button>
-        <button class="btn btn-outline" onclick="exportMaterialLibraryToXLSX()">📊 导出材料库 Excel</button>
-        <label class="btn btn-outline" style="cursor:pointer;">📤 导入材料库 CSV <input type="file" id="materialImportFile" accept=".csv" style="display:none;" onchange="importMaterialCSV(event)"></label>
+        <button class="btn" onclick="downloadMaterialCSVTemplate()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg> 下载材料库 CSV 模板</button>
+        <button class="btn btn-outline" onclick="exportMaterialCSV()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3"/></svg> 导出材料库 CSV</button>
+        <button class="btn btn-outline" onclick="exportMaterialLibraryToXLSX()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/></svg> 导出材料库 Excel</button>
+        <label class="btn btn-outline" style="cursor:pointer;"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5M12 3v12"/></svg> 导入材料库 CSV <input type="file" id="materialImportFile" accept=".csv" style="display:none;" onchange="importMaterialCSV(event)"></label>
       </div>
     </div>
     <div id="compContent"></div>
@@ -543,7 +544,7 @@
     <div class="card">
       <div class="card-title">分析与查询范围</div>
       <div class="alert alert-info" style="margin-bottom:15px;">
-        <div>💡</div>
+        <div><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg></div>
         <div><strong>操作指南：</strong>下载 Excel 或 CSV 模板填写后导入，Excel 日期单元格会自动转换为标准格式。<strong style="color:var(--ok);">系统已开启防重复校验</strong>，多次导入同一文件自动跳过已存在的数据，确保台账干净无冗余。</div>
       </div>
       <div class="dm-filter-row">
@@ -598,7 +599,7 @@
       <summary>新增检测或登记换管</summary>
     <div class="grid-2">
       <div class="card">
-        <div class="card-title">新增寿命事件 / 检测记录 <button class="btn btn-outline" style="float:right; padding:4px 12px; font-size:12px;" onclick="openDrawingsForSys('')">📄 设计图纸</button></div>
+        <div class="card-title">新增寿命事件 / 检测记录 <button class="btn btn-outline" style="float:right; padding:4px 12px; font-size:12px;" onclick="openDrawingsForSys('')"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg> 设计图纸</button></div>
         <div class="form-group"><label>机组/炉号（可选）</label><select id="dm-boiler"><option value="">未指定（按编码推断）</option><option value="1">1号机组</option><option value="2">2号机组</option></select></div>
         <div class="form-group"><label>管段编码</label><input type="text" id="dm-code" placeholder="例: 1G-SLB-WB-F000-R015-Q" oninput="syncDataEntryBoilerFromCode()" /></div>
         <div class="form-group"><label>规格</label><input type="text" id="dm-spec" placeholder="例: Φ63.5×7.5" /></div>
@@ -608,7 +609,7 @@
         <div class="form-group"><label>事件类型</label><select id="dm-type"><option>测厚</option><option>硬度</option><option>金相分析</option><option>无损检测</option><option>割管取样</option><option>检修维护</option></select></div>
         <div class="form-group"><label>日期</label><input type="date" id="dm-date" /></div>
         <div class="form-group"><label>详细数据/结论</label><textarea id="dm-desc" rows="3"></textarea></div>
-        <button class="btn" style="width:100%;" onclick="addUserEvent()">💾 保存记录</button>
+        <button class="btn" style="width:100%;" onclick="addUserEvent()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg> 保存记录</button>
       </div>
       <div class="card">
         <div class="card-title">管段更换登记</div>
@@ -618,21 +619,21 @@
         <div class="form-group"><label>新管段编码（同管位）</label><input type="text" id="dm-newcode" placeholder="例: 1G-DZRQ-GQ-4KJ-L065-Q" oninput="syncReplacementBoilerFromCode()" /></div>
         <div class="form-group"><label>更换原因</label><input type="text" id="dm-reason" /></div>
         <div class="form-group"><label>更换日期</label><input type="date" id="dm-rep-date" /></div>
-        <button class="btn" style="width:100%;" onclick="addReplacement()">🔄 登记更换</button>
+        <button class="btn" style="width:100%;" onclick="addReplacement()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg> 登记更换</button>
       </div>
     </div>
     </details>
     <details class="card analysis-disclosure" id="dm-record-query">
       <summary>查询、编辑或导入检测记录</summary>
       <div style="display:flex; gap:10px; margin-bottom:15px; flex-wrap:wrap;">
-        <button class="btn" onclick="downloadXLSXTemplate()">📗 下载 Excel 录入模板</button>
-        <button class="btn btn-outline" onclick="downloadCSVTemplate()">📄 下载 CSV 录入模板</button>
-        <button class="btn btn-outline" onclick="exportCSV()">📥 导出筛选范围数据 (CSV)</button>
-        <button class="btn btn-outline" onclick="exportLifecycleDataToXLSX()">📊 导出筛选范围 Excel</button>
-        <label class="btn" style="cursor:pointer;">📤 导入 Excel 数据 <input type="file" id="importXlsxFile" accept=".xlsx,.xls" style="display:none;" onchange="importXLSX(event)"></label>
-        <label class="btn btn-outline" style="cursor:pointer;">📤 导入 CSV 数据 <input type="file" id="importFile" accept=".csv" style="display:none;" onchange="importCSV(event)"></label>
+        <button class="btn" onclick="downloadXLSXTemplate()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/></svg> 下载 Excel 录入模板</button>
+        <button class="btn btn-outline" onclick="downloadCSVTemplate()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg> 下载 CSV 录入模板</button>
+        <button class="btn btn-outline" onclick="exportCSV()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3"/></svg> 导出筛选范围数据 (CSV)</button>
+        <button class="btn btn-outline" onclick="exportLifecycleDataToXLSX()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/></svg> 导出筛选范围 Excel</button>
+        <label class="btn" style="cursor:pointer;"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5M12 3v12"/></svg> 导入 Excel 数据 <input type="file" id="importXlsxFile" accept=".xlsx,.xls" style="display:none;" onchange="importXLSX(event)"></label>
+        <label class="btn btn-outline" style="cursor:pointer;"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5M12 3v12"/></svg> 导入 CSV 数据 <input type="file" id="importFile" accept=".csv" style="display:none;" onchange="importCSV(event)"></label>
         <button class="btn btn-outline" onclick="exportCloudConflictBackup()" title="导出同步冲突的本机、云端及共同基线副本，不修改共享数据">导出同步冲突副本</button>
-        <button class="btn btn-outline" style="border-color:var(--danger); color:var(--danger);" onclick="clearLocalData()" title="仅清理本浏览器缓存；云端共享数据保持不变，刷新后会自动重新载入">🗑 备份并清理本机缓存</button>
+        <button class="btn btn-outline" style="border-color:var(--danger); color:var(--danger);" onclick="clearLocalData()" title="仅清理本浏览器缓存；云端共享数据保持不变，刷新后会自动重新载入"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg> 备份并清理本机缓存</button>
       </div>
       <div id="dm-batch-bar" style="display:flex; gap:10px; margin-bottom:10px; flex-wrap:wrap; align-items:center;"></div>
       <div id="dm-duplicate-report" class="dm-duplicate-report" aria-live="polite" hidden></div>
@@ -734,20 +735,21 @@
       <div class="stat-card"><div class="stat-label">过热器 (SH)</div><div class="stat-value" id="invSH" style="color:var(--warn)">4,226</div></div>
       <div class="stat-card"><div class="stat-label">再热+省煤器</div><div class="stat-value" id="invRhEco" style="color:var(--accent-3)">4,180</div></div>
     </div>
-    <div class="card">
-      <div class="card-title">全厂管段编码规则矩阵</div>
+    <div id="inventorySpatialHost" style="margin-bottom:18px;"></div>
+    <details class="card analysis-disclosure">
+      <summary>全厂管段编码规则矩阵（17 类受热面维度）</summary>
       <div class="table-wrap inventory-matrix-wrap">
         <table><thead><tr><th>部件名称</th><th>系统</th><th>部件</th><th>位置/编号范围</th><th>编码数/炉</th><th>规格</th><th>材质</th></tr></thead><tbody id="matrixBody"></tbody></table>
       </div>
-    </div>
+    </details>
     <div class="card">
       <div class="card-title">全量台账生成与导出引擎</div>
       <p style="color:var(--text-dim); font-size:13px; margin-bottom:15px;">基于矩阵规则，瞬间生成 <strong id="invTotalNote" style="color:var(--accent);">9,512条/炉</strong> 精确管码的标准化CSV文件，可直接导入 ERP/EAM 系统。</p>
       <div style="display:flex; gap:15px; flex-wrap:wrap;">
-        <button class="btn" onclick="generateCSV(1)">⚡ 生成 1号炉 CSV</button>
-        <button class="btn" onclick="generateCSV(2)">⚡ 生成 2号炉 CSV</button>
-        <button class="btn btn-outline" onclick="generateCSV(0)">📦 生成 全厂合并 CSV</button>
-        <button class="btn btn-outline" onclick="exportInventoryToXLSX('all')">📊 导出 全厂台账 Excel</button>
+        <button class="btn" onclick="generateCSV(1)"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L3 14h7l-1 8 10-12h-7z"/></svg> 生成 1号炉 CSV</button>
+        <button class="btn" onclick="generateCSV(2)"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L3 14h7l-1 8 10-12h-7z"/></svg> 生成 2号炉 CSV</button>
+        <button class="btn btn-outline" onclick="generateCSV(0)"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.3 7l8.7 5 8.7-5M12 22V12"/></svg> 生成 全厂合并 CSV</button>
+        <button class="btn btn-outline" onclick="exportInventoryToXLSX('all')"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/></svg> 导出 全厂台账 Excel</button>
       </div>
       <div class="progress-bar" id="invProgBar" style="display:none; margin-top:15px;"><div class="progress-fill" id="invProgFill"></div></div>
       <div class="log-box" id="invLogBox"></div>
@@ -759,6 +761,7 @@
   <!-- 10. DIAGRAM -->
   <section class="view" id="view-diagram">
     <div class="section-title"><h2>锅炉受热面炉管分布图</h2><span class="sub">Π型设计 · 宝钢湛江 1/2#机组 (点击管排查看运行参数)</span></div>
+    <div id="diagramHeatToolbar"></div>
     <div class="boiler-diagram">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 950" width="100%" height="100%" class="boiler-svg" role="img" aria-label="Π型锅炉受热面炉管分布示意图（双烟道平行布置）">
         <defs>
@@ -781,6 +784,11 @@
         <text x="52" y="82" font-size="12" fill="#5d7593" letter-spacing="4">Π 型锅炉 · 双烟道平行布置 · 汽水系统</text>
         <rect x="52" y="94" width="150" height="2" rx="1" fill="var(--dg-title-line)"/>
 
+        <!-- ═══ 炉膛水冷壁热区 (SLB) ═══ -->
+        <g class="boiler-zone" data-zone="slb" onclick="showZone('slb')">
+          <rect x="216" y="420" width="398" height="340" rx="10" fill="transparent" stroke="transparent" stroke-width="2"/>
+          <text x="415" y="450" font-size="13" font-weight="700" fill="var(--dg-annot)" text-anchor="middle">水冷壁 SLB (点击查看四墙/灰斗图谱)</text>
+        </g>
         <!-- ═══ 炉膛 ═══ -->
         <polygon points="212,190 212,772 352,886 488,886 618,772 618,190" fill="var(--dg-furnace-fill)" stroke="var(--dg-structure)" stroke-width="3"/>
         <polygon points="238,300 238,742 362,846 478,846 592,742 592,300" fill="url(#fireGlow)" opacity=".85"/>
@@ -811,7 +819,7 @@
         <text x="240" y="163" font-size="11" fill="var(--dg-ceil-text)">顶棚过热器 RSH</text>
 
         <!-- 全大屏过热器 DPGRQ -->
-        <g class="boiler-zone" onclick="showZone('qdp')">
+        <g class="boiler-zone" data-zone="qdp" onclick="showZone('qdp')">
           <title>全大屏过热器 DPGRQ · 点击查看运行参数</title>
           <rect x="228" y="204" width="188" height="7" fill="#ef4444" opacity=".8"/>
           <g fill="rgba(239,68,68,.14)" stroke="#ef4444" stroke-width="1.8">
@@ -823,7 +831,7 @@
         </g>
 
         <!-- 屏式(后屏) PSGRQ -->
-        <g class="boiler-zone" onclick="showZone('hp')">
+        <g class="boiler-zone" data-zone="hp" onclick="showZone('hp')">
           <title>屏式过热器 PSGRQ · 点击查看运行参数</title>
           <rect x="438" y="216" width="158" height="7" fill="#f97316" opacity=".8"/>
           <g fill="rgba(249,115,22,.13)" stroke="#f97316" stroke-width="1.8">
@@ -838,7 +846,7 @@
         <text x="830" y="392" font-size="12" fill="#5d7593" text-anchor="middle" letter-spacing="4">水 平 烟 道</text>
 
         <!-- 高温过热器 GGRQ -->
-        <g class="boiler-zone" onclick="showZone('gg')">
+        <g class="boiler-zone" data-zone="gg" onclick="showZone('gg')">
           <title>高温过热器 GGRQ · 点击查看运行参数</title>
           <rect x="668" y="196" width="152" height="6" fill="#f59e0b" opacity=".8"/>
           <g fill="rgba(245,158,11,.13)" stroke="#f59e0b" stroke-width="1.8">
@@ -849,7 +857,7 @@
         </g>
 
         <!-- 高温再热器 GZRQ -->
-        <g class="boiler-zone" onclick="showZone('gz')">
+        <g class="boiler-zone" data-zone="gz" onclick="showZone('gz')">
           <title>高温再热器 GZRQ · 点击查看运行参数</title>
           <rect x="852" y="196" width="152" height="6" fill="#a855f7" opacity=".8"/>
           <g fill="rgba(168,85,247,.13)" stroke="#a855f7" stroke-width="1.8">
@@ -868,7 +876,7 @@
         <text transform="rotate(90 1209 290)" x="1209" y="294" font-size="11" fill="var(--dg-annot)" text-anchor="middle" letter-spacing="3">分隔墙</text>
 
         <!-- 低再（靠锅炉侧·左烟道）DZRQ -->
-        <g class="boiler-zone" onclick="showZone('dwzr')">
+        <g class="boiler-zone" data-zone="dwzr" onclick="showZone('dwzr')">
           <title>低温再热器 DZRQ（锅炉侧烟道，挡板调温）· 点击查看运行参数</title>
           <rect x="1078" y="222" width="118" height="130" rx="6" fill="rgba(139,92,246,.12)" stroke="#8b5cf6" stroke-width="2"/>
           <rect x="1078" y="222" width="118" height="130" rx="6" fill="url(#tubeH)"/>
@@ -878,7 +886,7 @@
         </g>
 
         <!-- 低过（靠尾部侧·右烟道）DGRQ -->
-        <g class="boiler-zone" onclick="showZone('dwgr')">
+        <g class="boiler-zone" data-zone="dwgr" onclick="showZone('dwgr')">
           <title>低温过热器 DGRQ（尾部侧烟道，挡板调温）· 点击查看运行参数</title>
           <rect x="1222" y="222" width="118" height="130" rx="6" fill="rgba(6,182,212,.12)" stroke="#06b6d4" stroke-width="2"/>
           <rect x="1222" y="222" width="118" height="130" rx="6" fill="url(#tubeH)"/>
@@ -906,7 +914,7 @@
         <path d="M 1356 388 H 1344" stroke="#64748b" stroke-width="1.4"/>
 
         <!-- 上级省煤器 -->
-        <g class="boiler-zone" onclick="showZone('smq')">
+        <g class="boiler-zone" data-zone="smq" onclick="showZone('smq')">
           <title>上级省煤器（第二级）· 点击查看运行参数</title>
           <rect x="1080" y="440" width="258" height="66" rx="6" fill="rgba(16,185,129,.12)" stroke="#10b981" stroke-width="2"/>
           <rect x="1080" y="440" width="258" height="66" rx="6" fill="url(#tubeH)"/>
@@ -915,7 +923,7 @@
         </g>
 
         <!-- 下级省煤器 -->
-        <g class="boiler-zone" onclick="showZone('smq')">
+        <g class="boiler-zone" data-zone="smq" onclick="showZone('smq')">
           <title>下级省煤器（第一级）· 点击查看运行参数</title>
           <rect x="1080" y="538" width="258" height="66" rx="6" fill="rgba(16,185,129,.12)" stroke="#10b981" stroke-width="2"/>
           <rect x="1080" y="538" width="258" height="66" rx="6" fill="url(#tubeH)"/>
@@ -924,7 +932,7 @@
         </g>
 
         <!-- SCR 脱硝 -->
-        <g class="boiler-zone" onclick="showZone('scr')">
+        <g class="boiler-zone" data-zone="scr" onclick="showZone('scr')">
           <title>SCR 脱硝反应器 · 点击查看运行参数</title>
           <rect x="1080" y="648" width="258" height="124" rx="6" fill="rgba(34,211,238,.07)" stroke="rgba(34,211,238,.65)" stroke-width="2" stroke-dasharray="8 5"/>
           <path d="M 1094 686 H 1324 M 1094 720 H 1324" stroke="rgba(34,211,238,.4)" stroke-width="2"/>
@@ -981,8 +989,8 @@
     <div class="card">
       <div class="card-title">图纸库</div>
       <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
-        <label class="btn" style="cursor:pointer;">📤 上传图纸（图片/PDF）<input type="file" id="drawingFileInput" accept="image/png,image/jpeg,image/webp,application/pdf" multiple style="display:none;" onchange="handleDrawingUpload(event)"></label>
-        <button type="button" class="btn btn-outline" id="drawingSyncBtn" onclick="syncDrawingsToCloud()" title="把本机图纸列表与云端缺失的图纸内容补传到云端，其他电脑才能看到">☁️ 同步到云端</button>
+        <label class="btn" style="cursor:pointer;"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5M12 3v12"/></svg> 上传图纸（图片/PDF）<input type="file" id="drawingFileInput" accept="image/png,image/jpeg,image/webp,application/pdf" multiple style="display:none;" onchange="handleDrawingUpload(event)"></label>
+        <button type="button" class="btn btn-outline" id="drawingSyncBtn" onclick="syncDrawingsToCloud()" title="把本机图纸列表与云端缺失的图纸内容补传到云端，其他电脑才能看到"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg> 同步到云端</button>
         <select id="drawingSysFilter" onchange="renderDesignDrawings()" style="padding:8px 10px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--text);">
           <option value="">全部受热面</option>
         </select>
@@ -1094,6 +1102,8 @@
 <script src="assets/app/operational-charts-v1.js" defer></script>
 <script src="assets/app/app-v7.9.js?v=20261208-chart-first" defer></script>
 <script src="assets/app/tube-viz-v1.js" defer></script>
+<script src="assets/app/tube-quad-timeline-v1.js" defer></script>
+<script src="assets/app/spatial-map-v1.js" defer></script>
 <script src="assets/app/maintenance-log-v1.js" defer></script>
 <script src="assets/app/ui-shell-v8.js" defer></script>
 <script src="assets/app/theme-toggle-v1.js" defer></script>

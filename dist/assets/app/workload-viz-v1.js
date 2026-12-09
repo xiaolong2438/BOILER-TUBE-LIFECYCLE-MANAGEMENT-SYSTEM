@@ -139,12 +139,43 @@
     const steps = Math.ceil(peak / step);
     return Array.from({ length: steps + 1 }, (_, i) => i * step);
   }
+  function heatOverview(model) {
+    const total = model.total;
+    const missing = model.groups.reduce((n, g) => n + countOf(g, AGES[0]), 0);
+    const covered = total - missing;
+    const recent = model.groups.reduce((n, g) => n + countOf(g, AGES[1]), 0);
+    const overdue = Math.max(0, covered - recent);
+    const covRatio = total ? covered / total : 0;
+    const r = 34, c = 2 * Math.PI * r;
+    const dash = (covRatio * c).toFixed(2);
+    const box = el('div', null, 'wv-kpi-hero');
+    const donut = el('div', null, 'wv-kpi-ring');
+    donut.innerHTML = `<svg viewBox="0 0 88 88" aria-hidden="true">
+      <circle class="wv-ring-bg" cx="44" cy="44" r="${r}" />
+      <circle class="wv-ring-fg" cx="44" cy="44" r="${r}" stroke-dasharray="${dash} ${c.toFixed(2)}" />
+    </svg><div class="wv-ring-center"><strong>${total ? percent(covered, total) : '—'}</strong><span>已检覆盖</span></div>`;
+    const cards = el('div', null, 'wv-kpi-cards');
+    const items = [
+      ['台账管位总量', fmt(total), '当前筛选范围', 'accent'],
+      ['已有检查记录', fmt(covered), total ? `占比 ${percent(covered, total)}` : '—', 'ok'],
+      ['未见检查记录', fmt(missing), total ? `占比 ${percent(missing, total)}` : '—', 'muted'],
+      ['6年以上超期', fmt(overdue), overdue ? '需优先安排复测' : '当前已检管位均在6年内', overdue ? 'warn' : 'ok']
+    ];
+    for (const [k, v, subText, tone] of items) {
+      const card = el('div', null, `wv-kpi-card wv-tone-${tone}`);
+      card.append(el('span', k, 'wv-kpi-k'), el('strong', v, 'wv-kpi-v'), el('small', subText, 'wv-kpi-s'));
+      cards.append(card);
+    }
+    box.append(donut, cards);
+    return box;
+  }
   function legend(model, heat) {
     const list = el('ul', null, 'wv-legend'); list.setAttribute('aria-label', heat ? '年限分档图例' : '登记类别图例');
     for (const column of model.columns) {
       const item = el('li'), swatch = el('span', null, 'wv-swatch');
       swatch.dataset.tone = toneFor(column, heat); swatch.setAttribute('aria-hidden', 'true');
-      item.append(swatch, column); list.append(item);
+      const sum = model.groups.reduce((n, g) => n + countOf(g, column), 0);
+      item.append(swatch, column, el('em', fmt(sum), 'wv-legend-num')); list.append(item);
     }
     return list;
   }
@@ -208,7 +239,8 @@
     for (const g of model.groups) {
       const item = el('div', null, 'wv-heat-item');
       const label = mark(g, null, g.label, 'wv-heat-label');
-      label.append(el('span', `${fmt(g.total)} 根`, 'wv-heat-total'));
+      const covered = g.total - countOf(g, AGES[0]);
+      label.append(el('span', `已检 ${fmt(covered)}（${percent(covered, g.total)}） · 共 ${fmt(g.total)} 根`, 'wv-heat-total'));
       const track = el('div', null, 'wv-heat-track'), stack = el('div', null, 'wv-heat-stack');
       stack.style.setProperty('--wv-size', `${share ? 100 : g.total / max * 100}%`);
       for (const column of model.columns) {
@@ -216,7 +248,7 @@
         const slice = count / g.total, value = share ? percent(count, g.total) : fmt(count);
         const segment = mark(g, column, '', 'wv-segment', `${fmt(count)} / ${fmt(g.total)} 根（${percent(count, g.total)}）`);
         segment.dataset.tone = toneFor(column, true); segment.style.setProperty('--wv-size', `${slice * 100}%`);
-        if ((share ? slice : count / max) >= .14) {
+        if ((share ? slice : count / max) >= .09) {
           const segmentValue = el('span', value); segmentValue.setAttribute('aria-hidden', 'true'); segment.append(segmentValue);
         }
         stack.append(segment);
@@ -317,7 +349,7 @@
         control.setAttribute('aria-pressed', String(state.mode === mode)); controls.append(control);
         modeButtons.set(mode, control);
       }
-      host.append(controls, legend(model, true), heatChart(model, state.mode, mark));
+      host.append(heatOverview(model), controls, legend(model, true), heatChart(model, state.mode, mark));
     } else {
       host.append(el('p', monthlySummary(model), 'wv-insight'), legend(model, false), monthlyChart(model, mark));
     }

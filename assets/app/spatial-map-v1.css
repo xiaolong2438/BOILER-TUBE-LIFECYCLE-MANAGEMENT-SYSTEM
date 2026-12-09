@@ -1,0 +1,180 @@
+/* 空间数字孪生：Π型锅炉热力图层 + 屏×管健康矩阵图谱 */
+.sm-diagram-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .65rem .9rem;
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--bg-1, var(--surface-glass-1));
+  border: 1px solid var(--line, rgba(128,150,170,.24));
+  box-shadow: var(--shadow-xs, 0 2px 10px rgba(0,0,0,.04));
+}
+.sm-diagram-hint { font-size: .78rem; color: var(--text-dim); margin-left: auto; }
+
+.sm-seg {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--surface-sunken, rgba(120,140,160,.1));
+  border: 1px solid var(--line-subtle, var(--line));
+}
+.sm-seg button {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  border-radius: 6px;
+  padding: 5px 11px;
+  font: inherit;
+  font-size: .8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .16s ease, color .16s ease, box-shadow .16s ease;
+}
+.sm-seg button[aria-pressed="true"] {
+  background: var(--bg-1, #fff);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.sm-seg button:focus-visible, .sm-pill:focus-visible, .sm-cell:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* SVG 锅炉受热面热力高亮与角标 */
+.boiler-svg .boiler-zone { cursor: pointer; transition: filter .18s ease; }
+.boiler-svg .boiler-zone[data-heat-tone="danger"] > rect:first-of-type { stroke: var(--danger) !important; stroke-width: 3 !important; filter: drop-shadow(0 0 8px color-mix(in srgb, var(--danger) 45%, transparent)); }
+.boiler-svg .boiler-zone[data-heat-tone="warn"] > rect:first-of-type { stroke: var(--warn) !important; stroke-width: 2.5 !important; }
+.boiler-svg .boiler-zone[data-heat-tone="ok"] > rect:first-of-type { stroke: var(--ok) !important; stroke-width: 2 !important; }
+.boiler-svg .boiler-zone[data-heat-tone="accent"] > rect:first-of-type { stroke: var(--accent) !important; stroke-width: 2.2 !important; }
+
+.sm-svg-badge rect { stroke-width: 1; }
+.sm-svg-badge text { font-size: 11px; font-weight: 700; font-family: system-ui, -apple-system, sans-serif; }
+.sm-svg-badge.sm-tone-danger rect { fill: var(--danger, #dc2626); stroke: rgba(255,255,255,.45); }
+.sm-svg-badge.sm-tone-danger text { fill: #fff; }
+.sm-svg-badge.sm-tone-warn rect { fill: var(--warn, #d97706); stroke: rgba(255,255,255,.4); }
+.sm-svg-badge.sm-tone-warn text { fill: #fff; }
+.sm-svg-badge.sm-tone-ok rect { fill: var(--ok, #0f8a5c); stroke: rgba(255,255,255,.35); }
+.sm-svg-badge.sm-tone-ok text { fill: #fff; }
+.sm-svg-badge.sm-tone-accent rect { fill: var(--accent, #0e7c9b); stroke: rgba(255,255,255,.35); }
+.sm-svg-badge.sm-tone-accent text { fill: #fff; }
+.sm-svg-badge.sm-tone-idle rect { fill: var(--surface-sunken, #e8f0f4); stroke: var(--line, #cbd8e0); }
+.sm-svg-badge.sm-tone-idle text { fill: var(--text-dim, #5d7482); }
+
+/* 屏 × 管空间健康矩阵面板 */
+.sm-panel {
+  border-radius: 14px;
+  border: 1px solid var(--line, rgba(128,150,170,.24));
+  background: var(--bg-1, var(--surface-glass-1));
+  padding: 16px 18px;
+  box-shadow: var(--shadow-card, 0 8px 28px rgba(0,0,0,.06));
+}
+.sm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line-subtle, var(--line));
+}
+.sm-kicker { font-size: .7rem; font-weight: 700; letter-spacing: .09em; color: var(--accent); text-transform: uppercase; }
+.sm-head h4 { margin: 2px 0 0; font-size: 1.02rem; font-weight: 700; color: var(--text-hi, var(--text)); }
+.sm-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: .82rem; color: var(--text-dim); }
+.sm-controls select { min-height: 34px; border-radius: 8px; padding: 4px 10px; font-size: .82rem; max-width: 100%; }
+
+.sm-legend { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
+.sm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 99px;
+  border: 1px solid var(--line-subtle, var(--line));
+  background: var(--surface-sunken, rgba(120,140,160,.06));
+  color: var(--text-hi, var(--text));
+  font: inherit;
+  font-size: .78rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease;
+}
+.sm-pill b { font-variant-numeric: tabular-nums; font-weight: 700; }
+.sm-pill[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--bg-1, transparent)); color: var(--accent); }
+.sm-pill i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; flex: none; }
+.sm-s-critical i { background: var(--danger, #dc2626); }
+.sm-s-warn i { background: var(--warn, #d97706); }
+.sm-s-normal i { background: var(--ok, #0f8a5c); }
+.sm-s-replaced i { background: repeating-linear-gradient(135deg, #2b9ad6 0 2px, #0e6596 2px 4px); }
+.sm-s-uninspected i { background: color-mix(in srgb, var(--accent) 12%, var(--surface-sunken, #e4edf2)); border: 1px solid var(--line); }
+
+.sm-grid-scroll {
+  overflow: auto;
+  max-height: 26rem;
+  border-radius: 10px;
+  border: 1px solid var(--line-subtle, var(--line));
+  background: var(--surface-sunken, rgba(120,140,160,.04));
+  padding: 10px;
+}
+.sm-matrix { display: grid; gap: 3px; width: max-content; min-width: 100%; }
+.sm-col-head, .sm-row {
+  display: grid;
+  grid-template-columns: 7.4rem repeat(var(--sm-cols), minmax(20px, 1fr));
+  align-items: center;
+  gap: 3px;
+}
+.sm-col-head { position: sticky; top: 0; z-index: 2; background: var(--surface-sunken, #eef4f7); padding-bottom: 4px; font-size: .7rem; font-weight: 700; color: var(--text-dim); text-align: center; }
+.sm-corner { text-align: left; padding-left: 4px; }
+.sm-row-label {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--surface-sunken, #eef4f7);
+  padding: 2px 6px;
+  font-size: .74rem;
+  font-weight: 600;
+  color: var(--text-hi, var(--text));
+  font-family: 'Consolas', monospace;
+  white-space: nowrap;
+}
+.sm-cell {
+  height: 20px;
+  min-width: 20px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  color: #fff;
+  cursor: pointer;
+  transition: transform .12s ease, box-shadow .12s ease, opacity .15s ease;
+}
+.sm-cell:hover { transform: scale(1.22); z-index: 3; box-shadow: 0 2px 10px rgba(0,0,0,.24); }
+.sm-cell.is-dim { opacity: .16; }
+.sm-c-critical { background: linear-gradient(135deg, #e5483e, #c82a22); box-shadow: 0 0 6px color-mix(in srgb, var(--danger) 40%, transparent); }
+.sm-c-warn { background: linear-gradient(135deg, #f0a52c, #d47e0e); }
+.sm-c-normal { background: linear-gradient(135deg, #19a878, #0f875c); }
+.sm-c-replaced { background: repeating-linear-gradient(135deg, #32a5e0 0 3px, #1271a8 3px 6px); }
+.sm-c-uninspected { background: color-mix(in srgb, var(--accent) 9%, var(--bg-1, #f2f7fa)); border-color: color-mix(in srgb, var(--line) 85%, transparent); color: transparent; }
+
+.sm-hover-bar {
+  margin-top: 10px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-sunken, transparent));
+  border: 1px solid var(--line-subtle, var(--line));
+  font-size: .79rem;
+  color: var(--text-hi, var(--text));
+  font-family: 'Consolas', system-ui, sans-serif;
+  min-height: 1.5rem;
+}
+.sm-empty { color: var(--text-dim); font-size: .84rem; text-align: center; padding: 20px 0; }
+
+@media (max-width: 700px) {
+  .sm-diagram-hint { margin-left: 0; width: 100%; }
+  .sm-panel { padding: 12px; }
+  .sm-col-head, .sm-row { grid-template-columns: 5.8rem repeat(var(--sm-cols), minmax(24px, 1fr)); }
+  .sm-cell { height: 24px; min-width: 24px; }
+}

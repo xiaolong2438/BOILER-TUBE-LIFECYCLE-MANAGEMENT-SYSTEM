@@ -3,7 +3,7 @@
   'use strict';
   const PAGE = 10;
   const assertions = { confirmed: '确认', uncertain: '待核实', negated: '否定' };
-  const state = { mode: 'margin', unit: 'all', surface: '', group: 'known', page: 0, code: '', cell: '', detailPage: 0 };
+  const state = { mode: 'margin', unit: 'all', surface: '', group: 'known', page: 0, code: '', cell: '', detailPage: 0, qZone: 'all', qZoom: 'all', qCluster: '' };
   const unitName = () => state.unit === 'all' ? '全部机组' : `${state.unit}号炉`;
   const surfaceOf = code => getCodeSystem(code) || '未标明';
   const surfaceName = () => state.surface ? drawingSurfaceLabel(state.surface) : '全部受热面';
@@ -103,6 +103,67 @@
     return state.surface ? { known: model.known.filter(r => inSurface(surfaceOf(r.code))), unknown: model.unknown.filter(r => inSurface(surfaceOf(r.code))) } : model;
   }
 
+  /* 四维换管决策象限数据：基于真实壁厚裕量、硬度偏离、缺陷极性与减薄压力，不凭空编造评分 */
+  function decisionPoints() {
+    return cachedTubeData('tube-viz:quadrant:' + state.unit, () => {
+      const mMap = new Map(margins().known.map(r => [r.code, r]));
+      const hMap = new Map([...hardnessList().known, ...hardnessList().unknown].map(r => [r.code, r]));
+      const defectByCode = new Map();
+      for (const e of userDB.events) {
+        if (!e.code || !inUnit(e.code) || ['报废更换', '安装投运'].includes(e.type)) continue;
+        const code = normalizedTubeCode(e.code);
+        const cur = defectByCode.get(code) || { confirmed: 0, uncertain: 0, keywords: [] };
+        for (const f of classifyInspectionFindings(e)) {
+          if (f.assertion === 'confirmed') { cur.confirmed++; cur.keywords.push(f.keyword); }
+          else if (f.assertion === 'uncertain') { cur.uncertain++; cur.keywords.push('待核:' + f.keyword); }
+        }
+        defectByCode.set(code, cur);
+      }
+
+      const points = [];
+      for (const [code, mRow] of mMap) {
+        const hb = hMap.get(code) || null;
+        const df = defectByCode.get(code) || { confirmed: 0, uncertain: 0, keywords: [] };
+        const hbPressure = hb && hb.deviation > 0 ? Math.min(45, Math.round(hb.deviation * 1.4)) : 0;
+        const dfPressure = Math.min(55, df.confirmed * 28 + df.uncertain * 12);
+        const pressure = Math.min(100, hbPressure + dfPressure);
+        const hasMultiEvidence = hbPressure > 0 || dfPressure > 0;
+        const margin = mRow.warning.margin;
+        const zone = margin <= 0 ? 'replace-now'
+          : (margin <= 0.20 + 1e-9 || pressure >= 25) ? 'inspect-priority'
+          : (pressure > 0 || margin <= 0.6) ? 'watch'
+          : 'safe';
+        const zoneLabel = {
+          'replace-now': '下次停炉必换区',
+          'inspect-priority': '重点复核/割管区',
+          'watch': '持续跟踪区',
+          'safe': '安全运行区'
+        }[zone];
+        const reasons = [];
+        if (margin <= 0) reasons.push(`壁厚触阈(${margin.toFixed(2)}mm)`);
+        else if (margin <= 0.20 + 1e-9) reasons.push(`逼近下限(+${margin.toFixed(2)}mm)`);
+        if (hb && hb.deviation > 0) reasons.push(`硬度${hb.label}`);
+        if (df.confirmed > 0) reasons.push(`确认缺陷 ${df.confirmed} 项`);
+        else if (df.uncertain > 0) reasons.push(`待核实 ${df.uncertain} 项`);
+        if (!hasMultiEvidence) reasons.push('仅单维测厚依据');
+
+        points.push({
+          code, sys: surfaceOf(code), margin, pressure, hasMultiEvidence, zone, zoneLabel,
+          reasons, mRow, hb, df,
+          radius: 7 + Math.min(11, df.confirmed * 3 + df.uncertain * 1.5 + (hb && hb.deviation > 0 ? 3 : 0))
+        });
+      }
+      const order = { 'replace-now': 0, 'inspect-priority': 1, 'watch': 2, 'safe': 3 };
+      points.sort((a, b) => order[a.zone] - order[b.zone] || a.margin - b.margin || b.pressure - a.pressure || a.code.localeCompare(b.code));
+      return points;
+    });
+  }
+
+  function filteredDecisionPoints() {
+    const pts = decisionPoints();
+    return state.surface ? pts.filter(p => inSurface(p.sys)) : pts;
+  }
+
   function filteredMargins() {
     const model = margins();
     return state.surface ? { known: model.known.filter(r => inSurface(surfaceOf(r.code))), unknown: model.unknown.filter(r => inSurface(surfaceOf(r.code))) } : model;
@@ -160,14 +221,14 @@
   }
   const pressed = yes => `aria-pressed="${yes}"`;
   function header() {
-    const observed = state.mode === 'margin'
+    const observed = state.mode === 'margin' || state.mode === 'quadrant'
       ? [...margins().known, ...margins().unknown].map(r => surfaceOf(r.code))
       : state.mode === 'hardness'
         ? [...hardnessList().known, ...hardnessList().unknown].map(r => surfaceOf(r.code))
         : findings().surfaces;
     const surfaces = [...new Set([...CODE_SYSTEMS.map(r => r.sys), ...observed, state.surface].filter(Boolean))];
-    return `<div class="tv-header"><div><div class="tv-kicker">管段综合分析 · 本地记录</div><h3>壁厚裕量、硬度劣化与缺陷证据</h3></div><div class="tv-controls"><label>机组 <select data-tv-unit aria-label="管段图表机组">${['all','1','2'].map(u=>`<option value="${u}" ${u === state.unit ? 'selected' : ''}>${u === 'all' ? '全部机组' : u+'号炉'}</option>`).join('')}</select></label><label>受热面 <select data-tv-surface aria-label="管段图表受热面"><option value="">全部受热面</option>${surfaces.map(sys=>`<option value="${h(sys)}" ${sys === state.surface ? 'selected' : ''}>${h(drawingSurfaceLabel(sys))}</option>`).join('')}</select></label>${button('report','加入报告')}</div></div>
-      <div class="tv-controls" role="group" aria-label="图表切换">${button('mode','壁厚裕量排序','margin',pressed(state.mode === 'margin'))}${button('mode','硬度劣化排行','hardness',pressed(state.mode === 'hardness'))}${button('mode','缺陷证据气泡矩阵','findings',pressed(state.mode === 'findings'))}</div>`;
+    return `<div class="tv-header"><div><div class="tv-kicker">管段综合分析 · 本地记录</div><h3>换管决策沙盘：壁厚裕量、硬度劣化与缺陷证据</h3></div><div class="tv-controls"><label>机组 <select data-tv-unit aria-label="管段图表机组">${['all','1','2'].map(u=>`<option value="${u}" ${u === state.unit ? 'selected' : ''}>${u === 'all' ? '全部机组' : u+'号炉'}</option>`).join('')}</select></label><label>受热面 <select data-tv-surface aria-label="管段图表受热面"><option value="">全部受热面</option>${surfaces.map(sys=>`<option value="${h(sys)}" ${sys === state.surface ? 'selected' : ''}>${h(drawingSurfaceLabel(sys))}</option>`).join('')}</select></label>${button('report','加入报告')}</div></div>
+      <div class="tv-controls" role="group" aria-label="图表切换">${button('mode','换管决策象限','quadrant',pressed(state.mode === 'quadrant'))}${button('mode','壁厚裕量排序','margin',pressed(state.mode === 'margin'))}${button('mode','硬度劣化排行','hardness',pressed(state.mode === 'hardness'))}${button('mode','缺陷证据气泡矩阵','findings',pressed(state.mode === 'findings'))}</div>`;
   }
   function marginDetail(row) {
     const { code, point, info, warning } = row;
@@ -246,14 +307,196 @@
       }).join('')}</div>` : '<p class="tv-empty">当前范围无此类硬度实测管段。</p>'}
       ${pager('page',state.page,list.length)}${selected ? hardnessDetail(selected) : ''}`;
   }
+  function quadrantDetail(pt) {
+    const { code, mRow, hb, df, zoneLabel, reasons, pressure } = pt;
+    return `<section class="tv-detail" tabindex="-1" data-tv-detail><h4>${h(code)} · ${h(zoneLabel)}</h4>
+      <p>壁厚实测 ${h(mRow.point.val)} mm（${h(mRow.point.dateStr)}）· ${h(pipe(mRow.info))}下限 ${mm(mRow.info.threshold)} mm · 裕量 <strong>${pt.margin >= 0 ? '+' : ''}${mm(pt.margin)} mm</strong></p>
+      <p>多维劣化压力指数：<strong>${pressure}</strong>（${h(reasons.join(' · '))}）${hb ? ` · 硬度 ${hb.val} HB（${h(hb.label)}）` : ''}${df.confirmed || df.uncertain ? ` · 确认缺陷 ${df.confirmed} / 待核 ${df.uncertain}` : ''}</p>
+      <div class="tv-controls">${button('profile','打开四轨寿命档案',code)}${button('trend','查看本地预测曲线',code)}${button('clear','清除选择')}</div></section>`;
+  }
+  function quadrantClusterDetail(cluster) {
+    const items = cluster.items;
+    state.detailPage = Math.min(state.detailPage, Math.max(0, Math.ceil(items.length / PAGE) - 1));
+    const pageItems = items.slice(state.detailPage * PAGE, (state.detailPage + 1) * PAGE);
+    return `<section class="tv-detail" tabindex="-1" data-tv-detail>
+      <h4>聚合簇明细 · ${h(cluster.zoneLabel)}（共 ${items.length} 根密集管段）</h4>
+      <p class="tv-note">以下管段在当前坐标尺度下位置邻近，已自动聚合避免重叠；点击任意管段可打开单管四轨档案或本地预测。</p>
+      <ol start="${state.detailPage * PAGE + 1}">${pageItems.map(p => `<li>
+        <strong>${h(p.code)}</strong> · 裕量 <strong>${p.margin >= 0 ? '+' : ''}${mm(p.margin)} mm</strong> · 压力 ${p.pressure} · ${h(p.reasons.join(' · '))}
+        <div class="tv-controls" style="margin:.3rem 0 0;">${button('profile','四轨档案',p.code)}${button('trend','本地预测',p.code)}</div>
+      </li>`).join('')}</ol>
+      ${pager('detail-page', state.detailPage, items.length)}
+      <div class="tv-controls">${button('clear','收起簇明细')}</div>
+    </section>`;
+  }
+  function clusterQuadrantPoints(pts, sx, sy) {
+    const dense = pts.length > 24;
+    const thresholdPx = dense ? 24 : 18;
+    const clusters = [];
+    for (const p of pts) {
+      const x = sx(p.margin), y = sy(p.pressure);
+      let hit = null;
+      if (pts.length > 10) {
+        for (const c of clusters) {
+          if (c.zone !== p.zone) continue;
+          if (Math.hypot(c.x - x, c.y - y) <= thresholdPx) { hit = c; break; }
+        }
+      }
+      if (hit) {
+        const n = hit.items.length;
+        hit.x = (hit.x * n + x) / (n + 1);
+        hit.y = (hit.y * n + y) / (n + 1);
+        hit.items.push(p);
+      } else {
+        clusters.push({ id: `cl-${clusters.length}`, zone: p.zone, zoneLabel: p.zoneLabel, x, y, items: [p] });
+      }
+    }
+    return clusters;
+  }
+  function quadrantChart() {
+    const allPts = filteredDecisionPoints();
+    const counts = allPts.reduce((acc, p) => (acc[p.zone]++, acc), { 'replace-now': 0, 'inspect-priority': 0, watch: 0, safe: 0 });
+    if (!allPts.length) {
+      return `<h4>四维换管决策象限图 · 壁厚裕量 × 多维劣化压力</h4><p class="tv-note">横轴为当前服役期日精度实测壁厚裕量（mm），纵轴由硬度超界幅度与确认/待核缺陷合成；未匹配理论下限的管段不绘入象限。</p><p class="tv-empty">当前筛选范围没有可定位裕量的实测管段。</p>`;
+    }
+    const zonePts = state.qZone === 'all' ? allPts
+      : state.qZone === 'risk' ? allPts.filter(p => p.zone !== 'safe')
+      : allPts.filter(p => p.zone === state.qZone);
+    const W = 880, H = 400, padL = 64, padR = 30, padT = 34, padB = 46;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const zoomFocus = state.qZoom === 'focus';
+    const visiblePts = zoomFocus ? zonePts.filter(p => p.margin >= -0.55 && p.margin <= 1.05) : zonePts;
+    const hiddenOut = zonePts.length - visiblePts.length;
+    const minX = zoomFocus ? -0.5 : Math.min(-0.35, ...visiblePts.map(p => p.margin - 0.12));
+    const maxX = zoomFocus ? 1.0 : Math.max(0.85, ...visiblePts.map(p => p.margin + 0.18));
+    const sx = v => padL + ((v - minX) / Math.max(0.01, maxX - minX)) * plotW;
+    const sy = v => padT + plotH - (Math.max(0, Math.min(100, v)) / 100) * plotH;
+    const x0 = sx(0), xNear = sx(0.20), ySplit = sy(25);
+    const toneOf = z => z === 'replace-now' ? 'var(--danger)' : z === 'inspect-priority' ? 'var(--warn)' : z === 'watch' ? 'var(--accent)' : 'var(--ok)';
+    const xTicks = [minX, 0, 0.2, 0.5, maxX].filter((v, i, arr) => i === 0 || i === arr.length - 1 || (v > minX + 0.08 && v < maxX - 0.08));
+
+    const clusters = clusterQuadrantPoints(visiblePts, sx, sy);
+    const dense = visiblePts.length > 30;
+    const selected = allPts.find(p => p.code === state.code);
+    const selectedCluster = clusters.find(c => c.id === state.qCluster && c.items.length > 1);
+    const placedLabels = [];
+    const canPlaceLabel = (cx, cy) => {
+      if (placedLabels.length >= 6) return false;
+      for (const box of placedLabels) {
+        if (Math.abs(box.x - cx) < 92 && Math.abs(box.y - cy) < 22) return false;
+      }
+      placedLabels.push({ x: cx, y: cy });
+      return true;
+    };
+
+    const svg = `<svg class="tv-quad-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="四维换管决策象限散点图">
+      <defs>
+        <pattern id="tvTechGrid" width="28" height="28" patternUnits="userSpaceOnUse">
+          <path d="M 28 0 L 0 0 0 28" fill="none" stroke="var(--line)" stroke-opacity="0.22" stroke-width="0.7" />
+        </pattern>
+        <linearGradient id="tvZoneDanger" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0%" style="stop-color:var(--danger)" stop-opacity="0.18" />
+          <stop offset="100%" style="stop-color:var(--danger)" stop-opacity="0.06" />
+        </linearGradient>
+        <linearGradient id="tvZoneWarn" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" style="stop-color:var(--warn)" stop-opacity="0.14" />
+          <stop offset="100%" style="stop-color:var(--warn)" stop-opacity="0.03" />
+        </linearGradient>
+        <linearGradient id="tvZoneSafe" x1="0" y1="1" x2="1" y2="0">
+          <stop offset="0%" style="stop-color:var(--ok)" stop-opacity="0.09" />
+          <stop offset="100%" style="stop-color:var(--accent)" stop-opacity="0.03" />
+        </linearGradient>
+        <filter id="tvGlowDanger" x="-40%" y="-40%" width="180%" height="180%">
+          <feGaussianBlur stdDeviation="3.2" result="blur" />
+          <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+        </filter>
+        <filter id="tvGlowSoft" x="-30%" y="-30%" width="160%" height="160%">
+          <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-opacity="0.22" />
+        </filter>
+      </defs>
+      <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" rx="10" fill="url(#tvTechGrid)" stroke="var(--line)" stroke-opacity="0.55" />
+      <rect x="${padL}" y="${padT}" width="${Math.max(0, x0 - padL).toFixed(1)}" height="${plotH}" rx="10" fill="url(#tvZoneDanger)" />
+      <rect x="${Math.max(padL, x0).toFixed(1)}" y="${padT}" width="${Math.max(0, xNear - Math.max(padL, x0)).toFixed(1)}" height="${plotH}" fill="url(#tvZoneWarn)" />
+      <rect x="${Math.max(padL, xNear).toFixed(1)}" y="${padT}" width="${Math.max(0, W - padR - Math.max(padL, xNear)).toFixed(1)}" height="${Math.max(0, ySplit - padT).toFixed(1)}" fill="url(#tvZoneWarn)" />
+      <rect x="${Math.max(padL, xNear).toFixed(1)}" y="${ySplit.toFixed(1)}" width="${Math.max(0, W - padR - Math.max(padL, xNear)).toFixed(1)}" height="${Math.max(0, padT + plotH - ySplit).toFixed(1)}" fill="url(#tvZoneSafe)" />
+      <path d="M ${padL} ${padT + 12} V ${padT} H ${padL + 14} M ${W - padR - 14} ${padT} H ${W - padR} V ${padT + 12} M ${padL} ${padT + plotH - 12} V ${padT + plotH} H ${padL + 14} M ${W - padR - 14} ${padT + plotH} H ${W - padR} V ${padT + plotH - 12}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-opacity="0.65" />
+      ${[0, 25, 50, 75, 100].map(v => `<line x1="${padL}" y1="${sy(v).toFixed(1)}" x2="${W - padR}" y2="${sy(v).toFixed(1)}" stroke="var(--line)" stroke-opacity="${v === 25 ? '0.6' : '0.32'}" stroke-dasharray="${v === 25 ? '6 4' : ''}" /><text x="${padL - 10}" y="${(sy(v) + 4).toFixed(1)}" text-anchor="end" fill="var(--text-dim)" font-size="10.5" font-weight="600">${v}</text>`).join('')}
+      ${xTicks.map(v => `<text x="${sx(v).toFixed(1)}" y="${padT + plotH + 17}" text-anchor="middle" fill="${v === 0 ? 'var(--danger)' : v === 0.2 ? 'var(--warn)' : 'var(--text-dim)'}" font-size="10" font-weight="${v === 0 || v === 0.2 ? '700' : '500'}">${v > 0 ? '+' : ''}${v.toFixed(2)}</text>`).join('')}
+      <line x1="${x0.toFixed(1)}" y1="${padT}" x2="${x0.toFixed(1)}" y2="${padT + plotH}" stroke="var(--danger)" stroke-width="2" />
+      <line x1="${xNear.toFixed(1)}" y1="${padT}" x2="${xNear.toFixed(1)}" y2="${padT + plotH}" stroke="var(--warn)" stroke-width="1.5" stroke-dasharray="6 4" />
+      <rect x="${Math.max(padL + 6, x0 - 94).toFixed(1)}" y="${padT + 8}" width="86" height="20" rx="10" fill="var(--danger)" fill-opacity="0.16" stroke="var(--danger)" stroke-opacity="0.5" />
+      <text x="${Math.max(padL + 49, x0 - 51).toFixed(1)}" y="${padT + 21.5}" text-anchor="middle" fill="var(--danger)" font-size="10.5" font-weight="700">必换线 0mm</text>
+      <rect x="${(xNear + 6).toFixed(1)}" y="${padT + 8}" width="92" height="20" rx="10" fill="var(--warn)" fill-opacity="0.15" stroke="var(--warn)" stroke-opacity="0.5" />
+      <text x="${(xNear + 52).toFixed(1)}" y="${padT + 21.5}" text-anchor="middle" fill="var(--warn)" font-size="10.5" font-weight="700">预警 +0.20mm</text>
+      <text x="${W - padR - 12}" y="${padT + 22}" text-anchor="end" fill="var(--warn)" font-size="11" font-weight="700">重点复核 / 割管区（硬度或缺陷叠加）</text>
+      <text x="${W - padR - 12}" y="${padT + plotH - 12}" text-anchor="end" fill="var(--ok)" font-size="11" font-weight="700">安全运行区</text>
+      <text x="${padL + plotW / 2}" y="${H - 8}" text-anchor="middle" fill="var(--text-hi)" font-size="11.5" font-weight="600">壁厚安全裕量 = 最新实测 − 理论下限（mm）</text>
+      <text x="16" y="${padT + plotH / 2}" text-anchor="middle" fill="var(--text-hi)" font-size="11" font-weight="600" transform="rotate(-90 16 ${padT + plotH / 2})">硬度 / 缺陷叠加压力指数</text>
+      ${clusters.map((c, idx) => {
+        const cx = c.x.toFixed(1), cy = c.y.toFixed(1);
+        const isCluster = c.items.length > 1;
+        const p = c.items[0];
+        const isCrit = c.zone === 'replace-now';
+        const isWarn = c.zone === 'inspect-priority';
+        if (isCluster) {
+          const active = state.qCluster === c.id;
+          const r = Math.min(22, 11 + Math.round(Math.sqrt(c.items.length) * 2.4));
+          return `<g class="tv-q-dot tv-q-cluster${active ? ' is-active' : ''}${isCrit ? ' is-critical' : ''}" style="--tv-delay:${Math.min(400, idx * 25)}ms" data-tv="qcluster" data-key="${h(c.id)}" role="button" tabindex="0" aria-label="${h(`${c.zoneLabel}聚合簇，共 ${c.items.length} 根管段，点击展开明细`)}">
+            <title>${h(`${c.zoneLabel} · 聚合 ${c.items.length} 根密集管段（点击展开列表）`)}</title>
+            ${isCrit || active ? `<circle class="tv-q-pulse" cx="${cx}" cy="${cy}" r="${r + 7}" fill="none" stroke="${toneOf(c.zone)}" stroke-width="1.8" />` : ''}
+            <circle class="tv-q-core" cx="${cx}" cy="${cy}" r="${r}" fill="${toneOf(c.zone)}" fill-opacity="${active ? '0.96' : '0.86'}" stroke="var(--bg-1)" stroke-width="2.4" filter="${isCrit ? 'url(#tvGlowDanger)' : 'url(#tvGlowSoft)'}" />
+            <text x="${cx}" y="${(c.y + 4).toFixed(1)}" text-anchor="middle" fill="#fff" font-size="11" font-weight="800" pointer-events="none">${c.items.length}</text>
+          </g>`;
+        }
+        const active = state.code === p.code;
+        const r = dense ? Math.max(5.5, p.radius - 1.5) : (p.radius + 2);
+        const shortCode = p.code.split('-').slice(1, 4).join('-');
+        const showLabel = (isCrit || isWarn || active) && canPlaceLabel(c.x, c.y - r - 14);
+        return `<g class="tv-q-dot${active ? ' is-active' : ''}${isCrit ? ' is-critical' : ''}" style="--tv-delay:${Math.min(400, idx * 35)}ms" data-tv="tube" data-key="${h(p.code)}" role="button" tabindex="0" aria-label="${h(`${p.code}，${p.zoneLabel}，裕量 ${p.margin.toFixed(2)}mm，压力 ${p.pressure}`)}">
+          <title>${h(`${p.code} | ${p.zoneLabel} | 裕量 ${p.margin >= 0 ? '+' : ''}${p.margin.toFixed(2)}mm | ${p.reasons.join('、')}`)}</title>
+          ${isCrit || active ? `<circle class="tv-q-pulse" cx="${cx}" cy="${cy}" r="${r + 7}" fill="none" stroke="${toneOf(p.zone)}" stroke-width="1.6" />` : ''}
+          <circle class="tv-q-core" cx="${cx}" cy="${cy}" r="${r}" fill="${toneOf(p.zone)}" fill-opacity="${active ? '0.96' : '0.84'}" stroke="${active ? 'var(--text-hi)' : 'var(--bg-1)'}" stroke-width="${active ? '2.8' : '2'}" filter="${isCrit ? 'url(#tvGlowDanger)' : 'url(#tvGlowSoft)'}" />
+          <circle cx="${(c.x - r * 0.28).toFixed(1)}" cy="${(c.y - r * 0.28).toFixed(1)}" r="${Math.max(1.5, r * 0.24).toFixed(1)}" fill="#fff" fill-opacity="0.55" pointer-events="none" />
+          ${showLabel ? `<g class="tv-q-tag" pointer-events="none"><rect x="${(c.x - 44).toFixed(1)}" y="${(c.y - r - 23).toFixed(1)}" width="88" height="17" rx="8.5" fill="var(--bg-1)" fill-opacity="0.92" stroke="${toneOf(p.zone)}" stroke-width="1" /><text x="${cx}" y="${(c.y - r - 11.5).toFixed(1)}" text-anchor="middle" fill="var(--text-hi)" font-size="9.5" font-weight="700">${h(shortCode)}</text></g>` : ''}
+        </g>`;
+      }).join('')}
+    </svg>`;
+
+    const clusterCount = clusters.filter(c => c.items.length > 1).length;
+    return `<h4>四维换管决策象限图 · 壁厚裕量 × 多维劣化压力</h4>
+      <p class="tv-note">横轴为实测壁厚距理论下限裕量（mm），纵轴由硬度超界幅度与确认/待核缺陷合成。测点密集时自动聚合成带数字的簇气泡，点击上方分区卡可单独筛选，避免连成一片。</p>
+      <div class="tv-kpi-strip" role="group" aria-label="决策分区筛选">
+        <button type="button" class="tv-kpi-tile tv-tile-danger" data-tv="qzone" data-key="replace-now" aria-pressed="${state.qZone === 'replace-now'}"><span>下次停炉必换区</span><strong>${counts['replace-now']} <small>根</small></strong><em>壁厚 ≤ 0mm 触阈</em></button>
+        <button type="button" class="tv-kpi-tile tv-tile-warn" data-tv="qzone" data-key="inspect-priority" aria-pressed="${state.qZone === 'inspect-priority'}"><span>重点复核 / 割管区</span><strong>${counts['inspect-priority']} <small>根</small></strong><em>逼近下限或硬度/缺陷异常</em></button>
+        <button type="button" class="tv-kpi-tile tv-tile-accent" data-tv="qzone" data-key="watch" aria-pressed="${state.qZone === 'watch'}"><span>持续跟踪区</span><strong>${counts.watch} <small>根</small></strong><em>裕量偏紧或单维关注</em></button>
+        <button type="button" class="tv-kpi-tile tv-tile-ok" data-tv="qzone" data-key="safe" aria-pressed="${state.qZone === 'safe'}"><span>安全运行区</span><strong>${counts.safe} <small>根</small></strong><em>裕量充裕且无叠加异常</em></button>
+      </div>
+      <div class="tv-quad-tools">
+        <div class="tv-controls" role="group" aria-label="象限快捷过滤">
+          ${button('qzone', `全部 ${allPts.length}`, 'all', pressed(state.qZone === 'all'))}
+          ${button('qzone', `仅看风险/关注 ${allPts.length - counts.safe}`, 'risk', pressed(state.qZone === 'risk'))}
+        </div>
+        <div class="tv-controls" role="group" aria-label="横轴视野缩放">
+          ${button('qzoom', '全范围', 'all', pressed(!zoomFocus))}
+          ${button('qzoom', '聚焦预警带 (-0.5~+1.0mm)', 'focus', pressed(zoomFocus))}
+        </div>
+        <span class="tv-note" style="margin:0 0 0 auto;">当前显示 ${visiblePts.length} 根${clusterCount ? `（含 ${clusterCount} 个密集聚合簇）` : ''}${hiddenOut ? ` · 视野外 ${hiddenOut} 根` : ''}</span>
+      </div>
+      <div class="tv-quad-wrap">${svg}</div>
+      ${selectedCluster ? quadrantClusterDetail(selectedCluster) : selected ? quadrantDetail(selected) : ''}`;
+  }
   function report() {
     const scope = unitName()+' · '+surfaceName()+' · '+(
-      state.mode === 'margin' ? '当前服役期最近日精度实测；同日取最小值'
+      state.mode === 'quadrant' ? '在役管段壁厚裕量×硬度/缺陷叠加决策象限'
+      : state.mode === 'margin' ? '当前服役期最近日精度实测；同日取最小值'
       : state.mode === 'hardness' ? '当前服役期最近硬度实测对照材质参考区间'
       : '全服役历史 · 本地检测与检修文本'
     );
     let payload;
-    if (state.mode === 'margin') {
+    if (state.mode === 'quadrant') {
+      const rows = filteredDecisionPoints().map(p => [p.code, p.zoneLabel, `${p.margin >= 0 ? '+' : ''}${mm(p.margin)}`, String(p.pressure), p.reasons.join('；')]);
+      payload = { title: '四维换管决策象限', scope, unit: 'mm / 指数', columns: ['管段', '决策分区', '壁厚裕量(mm)', '劣化压力', '依据'], rows };
+    } else if (state.mode === 'margin') {
       const rows = filteredMargins()[state.group].map(({code,point,info,warning})=>[code,point.dateStr,String(point.val),pipe(info),mm(info.threshold),mm(warning.margin),info.reason || warning.label,info.source]);
       payload={title:'在役壁厚裕量 · '+(state.group === 'known' ? '可排序' : '不可判定'),scope,unit:'mm',columns:['管段','测量日期','实测','管型','下限','裕量','判定','阈值来源'],rows};
     } else if (state.mode === 'hardness') {
@@ -279,24 +522,27 @@
     setAIVisibilityStatus('已按当前服役期的本地有效测厚记录展示模型结果。','info');
     scrollToAIResults();
   }
-  function resetSelection() { state.code=''; state.cell=''; state.detailPage=0; }
+  function resetSelection() { state.code=''; state.cell=''; state.qCluster=''; state.detailPage=0; }
   function onClick(event) {
-    const b = event.target.closest('button[data-tv]');
+    const b = event.target.closest('[data-tv]');
     if (!b) return;
     const {tv:action,key} = b.dataset;
-    const returnTo = action === 'clear' ? (state.mode === 'findings' ? ['cell',state.cell] : ['tube',state.code]) : [action,key];
+    const returnTo = action === 'clear' ? (state.mode === 'findings' ? ['cell',state.cell] : state.qCluster ? ['qcluster',state.qCluster] : ['tube',state.code]) : [action,key];
     if (action==='report') { report(); return; }
     if (action==='profile' || action==='trend') { openLocal(key,action==='trend'); return; }
     if (action==='mode' || action==='group') { state[action]=key; state.page=0; resetSelection(); }
+    if (action==='qzone') { state.qZone = state.qZone === key && key !== 'all' ? 'all' : key; resetSelection(); }
+    if (action==='qzoom') { state.qZoom = key; resetSelection(); }
+    if (action==='qcluster') { state.qCluster = key; state.code = ''; state.detailPage = 0; }
     if (action==='page') { state.page=Number(key); resetSelection(); }
-    if (action==='tube') state.code=key;
+    if (action==='tube') { state.code=key; state.qCluster=''; }
     if (action==='cell') { state.cell=key; state.detailPage=0; }
     if (action==='detail-page') state.detailPage=Number(key);
     if (action==='clear') resetSelection();
     refresh();
     const host = state.mode === 'findings' ? byId('tubeFindingsMatrix') : byId('tubeMarginRanking');
     const controls = [...byId('tubeMarginRanking').querySelectorAll('[data-tv]'), ...byId('tubeFindingsMatrix').querySelectorAll('[data-tv]')];
-    const focus = ['cell','tube','detail-page'].includes(action) ? host.querySelector('[data-tv-detail]') :
+    const focus = ['cell','tube','qcluster','detail-page'].includes(action) ? host.querySelector('[data-tv-detail]') :
       controls.find(el=>el.dataset.tv===returnTo[0] && el.dataset.key===returnTo[1] && !el.disabled) ||
       (action === 'page' ? host.querySelector('.tv-rank') : null) || host.querySelector('button:not(:disabled)');
     focus?.focus();
@@ -312,7 +558,7 @@
       state.page=0; resetSelection(); refresh(); rank.querySelector(`[data-tv-${filter}]`)?.focus();
     };
     const showFindings = state.mode === 'findings';
-    const primary = state.mode === 'margin' ? marginChart() : state.mode === 'hardness' ? hardnessChart() : '';
+    const primary = state.mode === 'quadrant' ? quadrantChart() : state.mode === 'margin' ? marginChart() : state.mode === 'hardness' ? hardnessChart() : '';
     rank.innerHTML=`<div class="card tube-viz">${header()}${primary}</div>`;
     matrix.hidden=!showFindings;
     matrix.innerHTML=showFindings ? `<div class="card tube-viz">${matrixChart()}</div>` : '';

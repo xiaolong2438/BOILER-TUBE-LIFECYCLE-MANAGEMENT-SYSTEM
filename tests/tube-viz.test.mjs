@@ -128,3 +128,39 @@ test('hardness mode ranks active tubes against material reference bands and keep
   h.click('tube',A);assert.match(html(),/较首测变化 -40 HB/);assert.match(html(),/hb1/);assert.match(html(),/hb2/);
   h.click('group','unknown');assert.deepEqual(h.report().rows.map(row=>row[0]),[C]);
 });
+
+test('decision quadrant partitions tubes by thickness margin and multi-evidence pressure without fabricating scores',()=>{
+  const h=setup([
+    measurement(A,'2026-04-08',6.30),
+    {code:A,date:'2026-04-08',datePrecision:'日',type:'无损检测',desc:'发现裂纹',sourceId:'q1'},
+    measurement(B,'2026-04-08',6.95),
+    {code:B,date:'2026-04-08',datePrecision:'日',type:'硬度',hardness:105,material:'SA-210C',sourceId:'q2'},
+    measurement(C,'2026-04-08',7.25)
+  ]);
+  h.enter();h.click('mode','quadrant');
+  const html=()=>h.els.tubeMarginRanking.innerHTML;
+  assert.match(html(),/下次停炉必换区<\/span><strong>1 /);
+  assert.match(html(),/安全运行区<\/span><strong>1 /);
+  const r=h.report();
+  assert.equal(r.title,'四维换管决策象限');
+  assert.equal(r.rows[0][0],A);
+  assert.equal(r.rows[0][1],'下次停炉必换区');
+  assert.match(r.rows[2][4],/仅单维测厚依据/);
+});
+
+test('decision quadrant clusters dense overlapping tubes and supports zone/zoom filtering',()=>{
+  const denseEvents = Array.from({length: 20}, (_, i) => measurement(`1G-SLB-WB-F000-R${String(i+1).padStart(3,'0')}-Q`, '2026-04-08', 7.20));
+  denseEvents.push(measurement('1G-SLB-WB-F000-R050-Q', '2026-04-08', 6.30));
+  const h = setup(denseEvents);
+  h.enter(); h.click('mode', 'quadrant');
+  const html = () => h.els.tubeMarginRanking.innerHTML;
+  assert.match(html(), /tv-q-cluster/, '20 根同位密集安全管段应自动聚合成簇气泡');
+  assert.match(html(), /含 1 个密集聚合簇/);
+  h.click('qzone', 'risk');
+  assert.match(html(), /当前显示 1 根/, '仅看风险/关注应过滤掉海量安全区绿点');
+  h.click('qzone', 'all');
+  const clKey = html().match(/data-tv="qcluster" data-key="([^"]+)"/)?.[1];
+  assert.ok(clKey);
+  h.click('qcluster', clKey);
+  assert.match(html(), /聚合簇明细.*共 20 根密集管段/);
+});

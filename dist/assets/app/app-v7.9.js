@@ -79,10 +79,18 @@ function showToast(message, type = 'info', duration = 3600) {
   const el = document.createElement('div');
   el.className = `toast ${type}`;
   el.setAttribute('role', 'status');
-  el.innerHTML = `<span class="toast-text">${escapeHTML(message)}</span><button type="button" class="toast-close" aria-label="关闭">×</button>`;
+  const textSpan = document.createElement('span');
+  textSpan.className = 'toast-text';
+  textSpan.textContent = String(message == null ? '' : message);
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'toast-close';
+  closeBtn.setAttribute('aria-label', '关闭');
+  closeBtn.textContent = '×';
+  el.append(textSpan, closeBtn);
   host.appendChild(el);
   const dismiss = () => { if(!el.parentNode) return; el.classList.add('leaving'); setTimeout(() => el.remove(), 240); };
-  el.querySelector('.toast-close').addEventListener('click', dismiss);
+  closeBtn.addEventListener('click', dismiss);
   if(duration > 0) setTimeout(dismiss, duration);
 }
 function downloadBlob(filename, content, type = 'text/plain;charset=utf-8;') { const blob = new Blob([content], { type }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename; a.click(); URL.revokeObjectURL(a.href); }
@@ -1208,7 +1216,7 @@ function renderDmDuplicateReport(records) {
   const groups = dmDuplicateGroups(records);
   const extra = groups.reduce((sum, group) => sum + group.length - 1, 0);
   const dedupeAction = groups.length && canManageTubeData()
-    ? `<div class="dm-duplicate-actions"><button type="button" class="btn" style="border-color:var(--danger); color:var(--danger);" onclick="dmDedupeDuplicates()">🧹 批量去重（删除 ${extra} 条，保留每组最早 1 条）</button></div>`
+    ? `<div class="dm-duplicate-actions"><button type="button" class="btn" style="border-color:var(--danger); color:var(--danger);" onclick="dmDedupeDuplicates()">批量去重（删除 ${extra} 条，保留每组最早 1 条）</button></div>`
     : '';
   report.innerHTML = `<div class="dm-duplicate-head"><strong>当前筛选范围：${groups.length} 组重复、涉及 ${extra + groups.length} 条记录（超出 ${extra} 条）</strong><span>按相同日期、规范管码、检查类型/内容及结果查重；仅标记，不自动删除，可核对后手动批量去重。</span></div>` + dedupeAction +
     (groups.length ? groups.map(group => {
@@ -1471,7 +1479,7 @@ function renderDMTable() {
   const bar = document.getElementById('dm-batch-bar');
   if (bar) {
     const report = document.getElementById('dm-duplicate-report');
-    const checkButton = `<button type="button" class="btn btn-outline" style="padding:3px 12px; font-size:11px;" onclick="dmToggleDuplicateReport()">${report && !report.hidden ? '收起查重' : '🔍 查重'}</button>`;
+    const checkButton = `<button type="button" class="btn btn-outline" style="padding:3px 12px; font-size:11px;" onclick="dmToggleDuplicateReport()">${report && !report.hidden ? '收起查重' : '<svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg> 查重'}</button>`;
     if (!manage) { bar.innerHTML = checkButton; }
     else {
       const n = dmSelectedTs.size;
@@ -1480,7 +1488,7 @@ function renderDMTable() {
         '<button class="btn btn-outline" style="padding:3px 12px; font-size:11px;" onclick="dmInvertSelection()">反选</button>' +
         '<button class="btn btn-outline" style="padding:3px 12px; font-size:11px;" onclick="dmClearSelection()">清除选择</button>' +
         (n
-          ? `<button class="btn" style="padding:3px 12px; font-size:11px; border-color:var(--danger); color:var(--danger);" onclick="dmDeleteSelected()">🗑 删除所选（${n}）</button>`
+          ? `<button class="btn" style="padding:3px 12px; font-size:11px; border-color:var(--danger); color:var(--danger);" onclick="dmDeleteSelected()"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg> 删除所选（${n}）</button>`
           : '<span style="font-size:11px; color:var(--text-dim);">勾选行后可全选/反选并批量删除</span>');
     }
   }
@@ -1598,7 +1606,7 @@ function openEditEvent(ts) {
       <div class="form-group"><label>日期${/^\d{4}$/.test(record.date || '') ? '（原记录仅有年份，请补全实际日期）' : ''}</label><input type="date" id="de-date" value="${isExactInspectionDate(record.date) ? escapeHTML(record.date) : ''}" /></div>
       <div class="form-group"><label>详细数据/结论</label><textarea id="de-desc" rows="3">${escapeHTML(record.desc || '')}</textarea></div>
       <div style="display:flex; gap:10px; margin-top:6px;">
-        <button class="btn" style="flex:1;" onclick="saveEventEdit(${Number(record.ts)})">💾 保存修改</button>
+        <button class="btn" style="flex:1;" onclick="saveEventEdit(${Number(record.ts)})"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg> 保存修改</button>
         <button class="btn btn-outline" onclick="closeDataEditModal()">取消</button>
       </div>
     </div>`);
@@ -1704,7 +1712,7 @@ function openEditReplacement(ts) {
       <div class="form-group"><label>更换日期</label><input type="date" id="dr-rep-date" value="${escapeHTML(record.date || '')}" /></div>
       <div class="alert alert-info" style="margin:6px 0 12px;"><div>ℹ</div><div>仅修改本条登记；如需调整其自动生成的“报废更换/安装投运”事件，请到事件表中单独编辑。</div></div>
       <div style="display:flex; gap:10px;">
-        <button class="btn" style="flex:1;" onclick="saveReplacementEdit(${Number(record.ts)})">💾 保存修改</button>
+        <button class="btn" style="flex:1;" onclick="saveReplacementEdit(${Number(record.ts)})"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg> 保存修改</button>
         <button class="btn btn-outline" onclick="closeDataEditModal()">取消</button>
       </div>
     </div>`);
@@ -2846,7 +2854,8 @@ const viewLifecycle = {
   generator: { init() { populateCodeGeneratorOptions(); genCode(); } },
   components: { refresh() { renderComponent(document.querySelector('.comp-tab.active')?.dataset.comp || 'ww'); } },
   headers: { init: renderHeaders },
-  inventory: { init: renderMatrix },
+  inventory: { init: renderMatrix, refresh() { window.BTSpatialMap?.refreshInventorySpatial(); } },
+  diagram: { refresh() { window.BTSpatialMap?.refreshDiagramOverlay(); } },
   datamgr: { refresh: renderDataManagerTables },
   drawings: { refresh: renderDesignDrawings },
   'maintenance-plan': { refresh: renderMaintenancePlan },
@@ -2906,7 +2915,7 @@ function invalidateViews(viewIds) {
   refreshView(activeViewId());
 }
 function invalidateTubeViews() {
-  invalidateViews(['dashboard', 'tube-analysis', 'maintenance-plan', 'datamgr', 'components']);
+  invalidateViews(['dashboard', 'tube-analysis', 'maintenance-plan', 'datamgr', 'components', 'inventory', 'diagram']);
   window.refreshWallMode?.();
 }
 
@@ -3114,7 +3123,9 @@ function buildTubeProfileHTML(rawCode, options = {}) {
   const timelineHTML = timeline.length
     ? timeline.map(t => `<div class="tl-item"><div class="tl-date">${escapeHTML(t.date)}</div><div class="tl-title">${escapeHTML(t.t)}</div><div class="tl-desc">${t.d}</div></div>`).join('')
     : '<div class="alert alert-info">暂无寿命事件记录。可在“数据录入”补充测厚、检修或更换信息后形成完整趋势。</div>';
-  return `<div class="tube-detail"><h3>${escapeHTML(code)} <span class="badge ${badge}" style="margin-left:10px;">${sourceLabel}</span></h3><div class="info-grid"><div class="info-item"><div class="k">名称/部件</div><div class="v">${escapeHTML(d.name)}</div></div><div class="info-item"><div class="k">规格材质</div><div class="v">${escapeHTML(d.spec)}</div></div><div class="info-item"><div class="k">首次记录/投运</div><div class="v">${escapeHTML(d.install)}</div></div><div class="info-item"><div class="k">状态/风险</div><div class="v" style="color:${statusColor}; font-size:12px;">${escapeHTML(d.risk)}</div></div></div>${loopBindHTML}${theoryHTML}${miniChartSVG}${aiTrendEntry}${actions}${window.BTTemperatureEvidence?.profileHTML(code) || ''}</div><div class="card"><div class="card-title">全寿命事件时间线 (共 ${timeline.length} 条)</div><div class="timeline">${timelineHTML}</div></div>`;
+  const quadHTML = window.BTQuadTimeline ? window.BTQuadTimeline.renderHTML(code) : '';
+  if (window.BTQuadTimeline) setTimeout(() => window.BTQuadTimeline.hydrateThermal(), 40);
+  return `<div class="tube-detail"><h3>${escapeHTML(code)} <span class="badge ${badge}" style="margin-left:10px;">${sourceLabel}</span></h3><div class="info-grid"><div class="info-item"><div class="k">名称/部件</div><div class="v">${escapeHTML(d.name)}</div></div><div class="info-item"><div class="k">规格材质</div><div class="v">${escapeHTML(d.spec)}</div></div><div class="info-item"><div class="k">首次记录/投运</div><div class="v">${escapeHTML(d.install)}</div></div><div class="info-item"><div class="k">状态/风险</div><div class="v" style="color:${statusColor}; font-size:12px;">${escapeHTML(d.risk)}</div></div></div>${loopBindHTML}${theoryHTML}${quadHTML}${miniChartSVG}${aiTrendEntry}${actions}${window.BTTemperatureEvidence?.profileHTML(code) || ''}</div><div class="card"><div class="card-title">全寿命事件时间线 (共 ${timeline.length} 条)</div><div class="timeline">${timelineHTML}</div></div>`;
 }
 function openTubeProfile(code, { profileOnly = false } = {}) {
   document.querySelector('[data-view="tube-analysis"]').click();
@@ -3542,7 +3553,7 @@ function openEditMaterialStock(encodedKey) {
       <div class="form-group"><label>预留位置</label><input type="text" id="ms-reserve" value="${escapeHTML(String(item.reserveLocation ?? ''))}" placeholder="例: 1号库房B区" /></div>
       <div class="form-group"><label>备注</label><textarea id="ms-remark" rows="3">${escapeHTML(String(item.remark ?? ''))}</textarea></div>
       <div style="display:flex; gap:10px; margin-top:6px;">
-        <button class="btn" style="flex:1;" onclick="saveMaterialStockEdit('${escapeHTML(encodedKey)}')">💾 保存修改</button>
+        <button class="btn" style="flex:1;" onclick="saveMaterialStockEdit('${escapeHTML(encodedKey)}')"><svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg> 保存修改</button>
         <button class="btn btn-outline" onclick="closeDataEditModal()">取消</button>
       </div>
     </div>`);
@@ -6618,7 +6629,7 @@ function drawingThumbFallback(host, id, label) {
 function renderDrawingThumbnail(host, id) {
   const meta = designDrawings.find(d => d && d.id === id);
   /* PDF 卡片只给图标：为了 130px 的缩略图去下载整份 PDF 是纯粹的带宽浪费 */
-  if (meta && meta.fileType === 'pdf') { drawingThumbFallback(host, id, '📄 点击查看'); return; }
+  if (meta && meta.fileType === 'pdf') { drawingThumbFallback(host, id, '<svg class="btn-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8"/></svg> 点击查看'); return; }
   ensureDrawingThumbnail(id).then(thumb => {
     if (!host.isConnected) return;
     /* 上线前上传的历史图纸还没有缩略图：先给占位，等用户点开查看器时再从原图补生成 */

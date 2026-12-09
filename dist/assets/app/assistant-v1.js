@@ -1038,27 +1038,29 @@
   /* ---------------- 渲染 ---------------- */
 
   function quickPrompts() {
+    var view = currentViewId();
+    var viewPrompts = {
+      dashboard: ['生成下次停炉换管与重点复核清单', '打开全厂换管决策象限', '检查高过空间健康图谱', '近两年壁厚趋势', '现在数据质量怎么样'],
+      inventory: ['检查高过空间健康图谱', '检查水冷壁空间健康图谱', '生成下次停炉换管与重点复核清单', '现在数据质量怎么样', '帮助'],
+      diagram: ['检查高过空间健康图谱', '检查高再空间健康图谱', '打开全厂换管决策象限', '生成下次停炉换管与重点复核清单', '帮助'],
+      'tube-analysis': ['打开全厂换管决策象限', '生成下次停炉换管与重点复核清单', '近两年壁厚趋势', '壁厚最薄前 10 根', '帮助'],
+      'maintenance-plan': ['生成下次停炉换管与重点复核清单', '检查高过空间健康图谱', '现在数据质量怎么样', '帮助'],
+      overtemperature: ['生成下次停炉换管与重点复核清单', '打开全厂换管决策象限', '各受热面事件数排行', '帮助'],
+      datamgr: ['生成下次停炉换管与重点复核清单', '现在数据质量怎么样', '查询 1 号炉高过的测厚记录', '帮助']
+    };
+    if (view && viewPrompts[view]) return viewPrompts[view].slice(0, 6);
     var module = core();
     if (!module || typeof module.toolsForRole !== 'function') {
-      return ['近两年壁厚趋势', '现在数据质量怎么样', '帮助'];
+      return ['生成下次停炉换管与重点复核清单', '打开全厂换管决策象限', '检查高过空间健康图谱', '帮助'];
     }
     var catalog = module.toolsForRole(currentRole());
-    var prompts = [];
-    /* 先放分析类示例（最能体现看图说话），再补其它工具示例 */
-    for (var i = 0; i < catalog.length; i += 1) {
+    var prompts = ['生成下次停炉换管与重点复核清单', '打开全厂换管决策象限', '检查高过空间健康图谱'];
+    for (var i = 0; i < catalog.length && prompts.length < 6; i += 1) {
       if (catalog[i].name !== 'data.analyze') continue;
       var analyzeExamples = Array.isArray(catalog[i].examples) ? catalog[i].examples : [];
-      for (var a = 0; a < analyzeExamples.length && prompts.length < 3; a += 1) prompts.push(analyzeExamples[a]);
+      for (var a = 0; a < analyzeExamples.length && prompts.length < 6; a += 1) prompts.push(analyzeExamples[a]);
     }
-    for (var j = 0; j < catalog.length && prompts.length < 6; j += 1) {
-      if (catalog[j].name === 'data.analyze') continue;
-      var examples = Array.isArray(catalog[j].examples) ? catalog[j].examples : [];
-      for (var k = 0; k < examples.length && prompts.length < 6; k += 1) prompts.push(examples[k]);
-    }
-    if (prompts.length < 3) {
-      prompts = prompts.concat(['现在数据质量怎么样', '查询 1 号炉 GGRQ 的测厚记录', '帮助']).slice(0, 6);
-    }
-    return prompts;
+    return prompts.slice(0, 6);
   }
 
   function viewState() {
@@ -2565,6 +2567,8 @@
     var lines = [
       '我是锅炉炉管数据助手，当前权限：' + roleName + '。',
       '我能做的事：',
+      '· 停炉工作包（新增）：自动汇总壁厚触阈必换、硬度/缺陷重点复核、漏检缺口与备件库存，一键入报告导出 Word/PDF。',
+      '· 空间与象限联动（新增）：一句中文直达任意受热面「屏×管空间健康图谱」、「四维换管决策象限」或单管「四轨同步档案」。',
       '· 清洗检查：上传 CSV/Excel 或图片/PDF（可直接拖入窗口、Ctrl+V 粘贴截图），我先跑一遍导入前检查（重复行、日期格式、编码范围等）。',
       '· 导入数据：清洗通过后二次确认再写入，导入后可一键撤销。',
       '· 导出数据：按当前机组筛选或全部，导出 CSV / Excel。',
@@ -2849,7 +2853,213 @@
     return true;
   }
 
+  /* ---------------- 检修决策副驾驶：停炉工作包 & 空间图谱/象限直达 ---------------- */
+
+  var COPILOT_SYS_MAP = [
+    ['GGRQ', /高过|高温过热器|GGRQ/i],
+    ['GZRQ', /高再|高温再热器|GZRQ/i],
+    ['DPGRQ', /大屏|全大屏|DPGRQ/i],
+    ['PSGRQ', /后屏|屏过|屏式|PSGRQ/i],
+    ['DGRQ', /低过|低温过热器|DGRQ/i],
+    ['DZRQ', /低再|低温再热器|DZRQ/i],
+    ['SLB', /水冷壁|冷灰斗|燃烧器|SLB/i],
+    ['SMQ', /省煤器|SMQ/i]
+  ];
+  var COPILOT_SYS_LABEL = {
+    GGRQ: '高温过热器', GZRQ: '高温再热器', DPGRQ: '全大屏过热器', PSGRQ: '后屏过热器',
+    DGRQ: '低温过热器', DZRQ: '低温再热器', SLB: '水冷壁', SMQ: '省煤器'
+  };
+
+  function parseCopilotUnit(raw) {
+    if (/(?:1#|1\s*号[炉机]?)/.test(raw)) return '1';
+    if (/(?:2#|2\s*号[炉机]?)/.test(raw)) return '2';
+    return 'all';
+  }
+
+  function parseCopilotSys(raw) {
+    for (var i = 0; i < COPILOT_SYS_MAP.length; i += 1) {
+      if (COPILOT_SYS_MAP[i][1].test(raw)) return COPILOT_SYS_MAP[i][0];
+    }
+    return '';
+  }
+
+  function buildOutageWorkpack(unit, sysFilter) {
+    var snap = snapshot();
+    var events = Array.isArray(snap.events) ? snap.events : [];
+    var replacements = Array.isArray(snap.replacements) ? snap.replacements : [];
+    var materials = Array.isArray(snap.materialLibrary) ? snap.materialLibrary : [];
+    var spatial = global.BTSpatialMap && typeof global.BTSpatialMap.buildPositionStatusMap === 'function'
+      ? global.BTSpatialMap.buildPositionStatusMap(unit)
+      : null;
+
+    var mustReplace = [];
+    var mustInspect = [];
+    var stockBySys = {};
+    materials.forEach(function (m) {
+      var s = text(m.sys).toUpperCase();
+      var qty = Number(m.stockQty);
+      if (s && Number.isFinite(qty) && qty > 0) stockBySys[s] = (stockBySys[s] || 0) + qty;
+    });
+
+    if (spatial && spatial.byPos) {
+      spatial.byPos.forEach(function (rec) {
+        if (sysFilter && rec.sys !== sysFilter) return;
+        if (rec.thicknessLevel === 'replace' || rec.confirmed > 0) {
+          var reason = [];
+          if (rec.thicknessLevel === 'replace') reason.push('壁厚触阈(' + (rec.margin != null ? rec.margin.toFixed(2) : '') + 'mm)');
+          if (rec.confirmed > 0) reason.push('确认缺陷:' + (rec.findings.join('、') || rec.confirmed + '项'));
+          mustReplace.push({ code: rec.code, sys: rec.sys, date: rec.lastDate || '—', reason: reason.join('；'), stock: stockBySys[rec.sys] || 0 });
+        } else if (rec.thicknessLevel === 'replace-soon' || rec.hardnessStatus === 'high' || rec.hardnessStatus === 'low' || rec.uncertain > 0) {
+          var r2 = [];
+          if (rec.thicknessLevel === 'replace-soon') r2.push('壁厚逼近下限(+' + (rec.margin != null ? rec.margin.toFixed(2) : '') + 'mm)');
+          if (rec.hardnessStatus === 'high') r2.push('硬度超上限(' + rec.hardness + 'HB)');
+          if (rec.hardnessStatus === 'low') r2.push('硬度偏低软化(' + rec.hardness + 'HB)');
+          if (rec.uncertain > 0) r2.push('待核实:' + (rec.findings.join('、') || rec.uncertain + '项'));
+          mustInspect.push({ code: rec.code, sys: rec.sys, date: rec.lastDate || '—', reason: r2.join('；'), stock: stockBySys[rec.sys] || 0 });
+        }
+      });
+    }
+
+    var cov = typeof global.getDashboardInspectionCoverage === 'function' ? global.getDashboardInspectionCoverage(unit) : null;
+    var topGaps = cov && Array.isArray(cov.bySurface)
+      ? cov.bySurface.filter(function (row) { return !sysFilter || row.sys === sysFilter; })
+        .slice().sort(function (a, b) { return b.gaps - a.gaps; }).slice(0, 3)
+      : [];
+
+    var unitLabel = unit === 'all' ? '全厂 (1#/2#)' : (unit + '#机组');
+    var scopeLabel = unitLabel + (sysFilter ? ' · ' + (COPILOT_SYS_LABEL[sysFilter] || sysFilter) : ' · 全受热面');
+    var rows = [];
+    mustReplace.forEach(function (x) { rows.push(['P1 · 必换评估', x.code, COPILOT_SYS_LABEL[x.sys] || x.sys, x.reason, x.date, x.stock ? x.stock + ' 根' : '未登记']); });
+    mustInspect.forEach(function (x) { rows.push(['P2 · 重点复核', x.code, COPILOT_SYS_LABEL[x.sys] || x.sys, x.reason, x.date, x.stock ? x.stock + ' 根' : '未登记']); });
+
+    var summaryLines = [
+      '已生成《下次停炉防磨防爆重点工作包》（' + scopeLabel + '）：',
+      '· P1 必换评估：' + mustReplace.length + ' 根（壁厚触阈或确认裂纹/氧化皮等缺陷）',
+      '· P2 重点复核：' + mustInspect.length + ' 根（壁厚逼近 +0.20mm、硬度超界或待核实观察）',
+      '· 台账检查覆盖：' + (cov ? (cov.seen + ' / ' + cov.total + ' 根，缺口最大：' + (topGaps.map(function (g) { return g.label + '(' + g.gaps + '根)'; }).join('、') || '无')) : '见检修模块')
+    ];
+    if (!rows.length) {
+      summaryLines.push('当前范围内暂无命中的触阈或异常管段（共扫描本地事件 ' + events.length + ' 条、换管 ' + replacements.length + ' 条），建议先重点安排漏检缺口抽查。');
+    } else {
+      summaryLines.push('可点击下方按钮一键将本工作包写入「专业分析报告」草稿（支持直接导出 Word/PDF），或跳转到换管决策象限查看分布。');
+    }
+
+    state.lastOutageWorkpack = {
+      title: '下次停炉防磨防爆重点工作包',
+      scope: scopeLabel + ' · 基于本地真实壁厚/硬度/缺陷与备件库存',
+      unit: '根',
+      columns: ['优先级', '管段编码', '受热面', '依据与异常说明', '最近记录', '同受热面备件库存'],
+      rows: rows.length ? rows : [['提示', '—', scopeLabel, '当前暂无触阈或异常命中管段，请核对未检缺口', '—', '—']]
+    };
+
+    var actions = [
+      { id: 'copilot-workpack-report', label: '加入专业报告（可导 Word）', kind: 'primary' },
+      { id: 'copilot-open-quadrant', label: '打开换管决策象限' }
+    ];
+    if (rows.length) actions.push({ id: 'copilot-workpack-csv', label: '导出工作包 CSV' });
+
+    reply(summaryLines.join(String.fromCharCode(10)), {
+      analysis: {
+        kind: 'outage-workpack',
+        title: '下次停炉防磨防爆重点工作包 · ' + scopeLabel,
+        summary: 'P1 必换 ' + mustReplace.length + ' 根 · P2 复核 ' + mustInspect.length + ' 根',
+        metrics: [
+          { label: 'P1 必换评估', value: mustReplace.length + ' 根', tone: mustReplace.length ? 'danger' : 'ok' },
+          { label: 'P2 重点复核', value: mustInspect.length + ' 根', tone: mustInspect.length ? 'warn' : 'ok' },
+          { label: '本地事件样本', value: events.length + ' 条' }
+        ],
+        insights: [
+          'P1 必换评估依据：壁厚触阈或确认裂纹/氧化皮等缺陷；P2 复核依据：壁厚逼近 +0.20mm、硬度超界或待核实观察。',
+          '同受热面备件库存直接读取材料库已登记根数，未填写项标为「未登记」。'
+        ],
+        table: {
+          columns: state.lastOutageWorkpack.columns,
+          rows: rows.slice(0, 12)
+        },
+        actions: actions
+      }
+    });
+  }
+
+  function tryCopilotCommand(raw) {
+    /* 1. 一键生成下次停炉换管与重点复核工作包 */
+    if (/(?:停炉|大修|A修|C修|防磨防爆).*(?:工作包|清单|方案|重点|必换)|生成.*(?:换管|复核).*清单/.test(raw)) {
+      buildOutageWorkpack(parseCopilotUnit(raw), parseCopilotSys(raw));
+      return true;
+    }
+
+    /* 2. 一句中文直达「换管决策象限」 */
+    if (/(?:打开|查看|切到|看下|看看).*(?:决策象限|换管象限|四维象限|象限图)/.test(raw)) {
+      var uQ = parseCopilotUnit(raw);
+      var sQ = parseCopilotSys(raw);
+      if (typeof global.switchView === 'function') global.switchView('tube-analysis');
+      var doc = global.document;
+      if (doc) {
+        var unitSel = doc.querySelector('#tubeMarginRanking [data-tv-unit]');
+        if (unitSel && uQ !== 'all') { unitSel.value = uQ; unitSel.dispatchEvent(new Event('change', { bubbles: true })); }
+        var sysSel = doc.querySelector('#tubeMarginRanking [data-tv-surface]');
+        if (sysSel && sQ) { sysSel.value = sQ; sysSel.dispatchEvent(new Event('change', { bubbles: true })); }
+        var qBtn = doc.querySelector('#tubeMarginRanking button[data-tv="mode"][data-key="quadrant"]');
+        if (qBtn) qBtn.click();
+      }
+      reply('已为您切到「管段综合分析 · 四维换管决策象限」' + (uQ !== 'all' ? '（' + uQ + '#炉）' : '') + (sQ ? '（' + (COPILOT_SYS_LABEL[sQ] || sQ) + '）' : '') + '。点击图中任意气泡可核对多维劣化依据并打开单管四轨时间轴。');
+      return true;
+    }
+
+    /* 3. 一句中文直达「空间数字孪生 · 屏×管健康图谱」或「锅炉热力分布图」 */
+    if (/(?:空间|屏\s*[×xX]\s*管|健康图谱|热力图谱|分布图).*(?:高过|高再|大屏|后屏|屏过|低过|低再|水冷壁|省煤器|图谱|打开|查看)|(?:检查|查看|打开).*(?:高过|高再|大屏|后屏|屏过|低过|低再|水冷壁|省煤器).*(?:空间|图谱|热力|矩阵)/.test(raw)) {
+      var uS = parseCopilotUnit(raw);
+      var sS = parseCopilotSys(raw) || 'GGRQ';
+      if (typeof global.switchView === 'function') global.switchView('inventory');
+      var host = global.document && global.document.getElementById ? global.document.getElementById('inventorySpatialHost') : null;
+      if (host && global.BTSpatialMap && typeof global.BTSpatialMap.renderTubeMatrix === 'function') {
+        global.BTSpatialMap.renderTubeMatrix(host, { unit: uS === 'all' ? '1' : uS, sys: sS });
+        if (typeof host.scrollIntoView === 'function') host.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      var stat = global.BTSpatialMap && typeof global.BTSpatialMap.buildPositionStatusMap === 'function'
+        ? global.BTSpatialMap.buildPositionStatusMap(uS === 'all' ? '1' : uS).bySys.get(sS)
+        : null;
+      var label = (uS === 'all' ? '1#机组' : uS + '#机组') + ' · ' + (COPILOT_SYS_LABEL[sS] || sS);
+      reply('已为您展开「' + label + '」屏 × 管空间健康图谱。' + (stat ? ('当前已检 ' + stat.inspected + '/' + stat.total + ' 根，触阈/缺陷 ' + stat.critical + ' 根，预警 ' + stat.warn + ' 根，历史换管 ' + stat.replaced + ' 根。') : '') + '点击任意彩色管格可直达单管四轨寿命档案。');
+      return true;
+    }
+
+    /* 4. 直接输入/询问某根具体管段编码（打开单管四轨同步档案） */
+    var codeMatch = raw.match(/(?:打开|查看|分析|诊断)\s*([12]G-[A-Z]{2,6}-[A-Z0-9-]+-[QW](?:\d{1,3})?)/i);
+    if (codeMatch && typeof global.openTubeProfile === 'function') {
+      var tubeCode = codeMatch[1].toUpperCase();
+      global.openTubeProfile(tubeCode, { profileOnly: true });
+      reply('已为您打开管段「' + tubeCode + '」的一体化档案与四轨同步全寿命时间轴（超温 / 壁厚 / 硬度 / 事件）。');
+      return true;
+    }
+
+    return false;
+  }
+
   function handleAction(actionId) {
+    if (actionId === 'copilot-workpack-report') {
+      if (!state.lastOutageWorkpack) { reply('请先生成下次停炉工作包。'); return; }
+      if (typeof global.addOperationalVizToReport === 'function') {
+        global.addOperationalVizToReport(state.lastOutageWorkpack);
+        reply('已将《下次停炉防磨防爆重点工作包》写入总览的「专业分析报告」草稿，可随时编辑并导出 Word/PDF。');
+      } else {
+        reply('当前环境未加载专业报告模块，可先导出工作包 CSV。');
+      }
+      return;
+    }
+    if (actionId === 'copilot-workpack-csv') {
+      var wp = state.lastOutageWorkpack;
+      if (!wp || !wp.rows || !wp.rows.length) { reply('暂无可导出的工作包明细。'); return; }
+      var stamp = new Date().toISOString().slice(0, 10);
+      if (downloadCsv(wp.columns, wp.rows, '下次停炉防磨防爆重点工作包_' + stamp + '.csv')) {
+        reply('已导出停炉重点工作包 CSV（' + wp.rows.length + ' 条）。');
+      }
+      return;
+    }
+    if (actionId === 'copilot-open-quadrant') {
+      tryCopilotCommand('打开换管决策象限');
+      return;
+    }
     if (actionId === 'import-confirm') { executeImport(); return; }
     if (actionId === 'import-again') { repeatImportCurrentAttachment(); return; }
     if (actionId === 'clean-cancel') {
@@ -2955,6 +3165,7 @@
       return;
     }
     if (answerAttachmentMeta(raw)) return;
+    if (tryCopilotCommand(raw)) return;
     var switched = attachmentReference(raw);
     if (switched && text(switched.id) && isBareAttachmentReference(raw)) {
       selectAttachment(switched.id);
