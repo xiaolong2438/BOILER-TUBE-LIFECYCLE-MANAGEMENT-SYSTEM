@@ -70,13 +70,17 @@
     codesByPos.forEach(({ code, events: evs }, pk) => {
       const sys = sysOf(code);
       const rep = replacedPos.get(pk) || null;
-      const realChecks = evs.filter(e => !/报废|安装投运|计划/.test(String(e.type || '')) && !/^计划项[：:]/.test(String(e.desc || '').trim()));
+      const svc = typeof tubeServiceEvidence === 'function' ? tubeServiceEvidence(code) : { current: evs, pending: [] };
+      const isReal = e => typeof isTubeInspectionEvidence === 'function' ? isTubeInspectionEvidence(e) : (!/报废|安装投运|计划/.test(String(e.type || '')) && !/^计划项[：:]/.test(String(e.desc || '').trim()));
+      const realChecks = svc.current.filter(isReal);
+      const pendingChecks = svc.pending.filter(isReal);
       const lastEvent = realChecks.slice().sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))[0] || null;
 
-      /* 壁厚判定 */
-      let thickness = null, margin = null, thicknessLevel = 'none', threshold = null;
-      if (typeof extractThicknessData === 'function' && typeof resolveMaterialTheoryThickness === 'function' && typeof assessReplacementWarning === 'function') {
-        const pt = extractThicknessData(code, { includeSystem: false }).at(-1);
+      /* 壁厚判定（复用当前服役期检修快照，含月精度；换管先后不明的归入待核） */
+      let thickness = null, margin = null, thicknessLevel = 'none', threshold = null, thicknessReason = '';
+      if (typeof resolveMaterialTheoryThickness === 'function' && typeof assessReplacementWarning === 'function') {
+        const snap = typeof latestTubeThickness === 'function' ? latestTubeThickness(code) : { point: typeof extractThicknessData === 'function' ? extractThicknessData(code, { includeSystem: false }).at(-1) : null, review: [] };
+        const pt = snap.point;
         if (pt) {
           thickness = pt.val;
           const info = resolveMaterialTheoryThickness(code, typeof selectedTubePipeType === 'function' ? selectedTubePipeType(code) : undefined);
@@ -84,10 +88,15 @@
           threshold = info?.threshold ?? null;
           margin = warn.margin;
           thicknessLevel = warn.level;
+          thicknessReason = info?.reason || '';
+        } else if (snap.review && snap.review.length) {
+          thickness = snap.review[0].val;
+          thicknessLevel = 'pending';
+          thicknessReason = '日期或换管先后待核实';
         }
       }
 
-      /* 硬度判定 */
+      /* 硬度判定（优先材料库正式限值，其次材质参考带） */
       let hardness = null, hardnessStatus = 'none', hardnessRef = null;
       const hbEvs = realChecks.filter(e => Number.isFinite(parseFloat(e.hardness)) && parseFloat(e.hardness) > 0)
         .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
@@ -95,7 +104,7 @@
         const lastHb = hbEvs[hbEvs.length - 1];
         hardness = parseFloat(lastHb.hardness);
         const mat = lastHb.material || (typeof getTubeMaterialText === 'function' ? getTubeMaterialText(code) : '');
-        const ref = typeof getHardnessMaterialRef === 'function' ? getHardnessMaterialRef(mat) : null;
+        const ref = typeof getTubeHardnessLimit === 'function' ? getTubeHardnessLimit(code, mat, lastHb.spec) : (typeof getHardnessMaterialRef === 'function' ? getHardnessMaterialRef(mat) : null);
         hardnessRef = ref;
         if (ref) hardnessStatus = hardness > ref.high ? 'high' : hardness < ref.low ? 'low' : 'normal';
         else hardnessStatus = 'unknown';
@@ -116,7 +125,7 @@
       /* 综合状态 */
       let status = 'uninspected';
       if (thicknessLevel === 'replace' || confirmed > 0) status = 'critical';
-      else if (thicknessLevel === 'replace-soon' || hardnessStatus === 'high' || hardnessStatus === 'low' || uncertain > 0) status = 'warn';
+      else if (thicknessLevel === 'replace-soon' || thicknessLevel === 'pending' || hardnessStatus === 'high' || hardnessStatus === 'low' || uncertain > 0 || pendingChecks.length > 0) status = 'warn';
       else if (realChecks.length > 0) status = 'normal';
       else if (rep) status = 'replaced';
 

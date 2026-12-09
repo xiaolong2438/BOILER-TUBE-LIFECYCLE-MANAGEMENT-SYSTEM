@@ -35,7 +35,7 @@ const ctx = vm.createContext({
 });
 for (const name of [
   'canonicalizeSystemAliases', 'normalizeCodeDirection', 'normalizedTubeCode', 'dmDuplicateKey', 'tubePositionKey', 'sameTubeMeasurement',
-  'isExactInspectionDate', 'inspectionDateYear', 'tubeEvidenceEvents', 'currentTubeEvents', 'parseTubeCode',
+  'isExactInspectionDate', 'inspectionDateYear', 'inspectionDateWindow', 'tubeEvidenceEvents', 'tubeServiceEvidence', 'currentTubeEvents', 'parseTubeCode',
   'matrixRowMatches', 'matchComponentFromCode', 'validateCodeAgainstMatrix', 'validateCodeAgainstRules',
   'extractThicknessData', 'getTubeProfileData', 'matrixExpandCodes', 'matrixRowCount',
   'getGeneratedTubeLedgerRows', 'tubeLocationText', 'isMaintenanceInspectionRecord',

@@ -47,6 +47,7 @@ function tubeHistoryIndex() {
   if(!cache.eventsByPosition) {
     cache.eventsByPosition = new Map();
     cache.installedByPosition = new Map();
+    cache.replacementsByPosition = new Map();
     userDB.events.forEach(event => {
       const key = tubePositionKey(event.code);
       if(!cache.eventsByPosition.has(key)) cache.eventsByPosition.set(key, []);
@@ -54,9 +55,9 @@ function tubeHistoryIndex() {
     });
     userDB.replacements.forEach(record => {
       const date = String(record.date || '');
-      if(!date) return;
-      [record.oldCode, record.newCode].forEach(code => {
-        const key = tubePositionKey(code);
+      new Set([record.oldCode, record.newCode].filter(Boolean).map(tubePositionKey)).forEach(key => {
+        if(!cache.replacementsByPosition.has(key)) cache.replacementsByPosition.set(key, []);
+        cache.replacementsByPosition.get(key).push(record);
         if(date > (cache.installedByPosition.get(key) || '')) cache.installedByPosition.set(key, date);
       });
     });
@@ -436,7 +437,8 @@ function applyCloudValue(key, value) {
   }
   if(key === 'boiler_material_library') {
     try { localStorage.setItem(MATERIAL_LIBRARY_KEY, JSON.stringify(value)); } catch (err) {}
-    invalidateViews(['components', 'dashboard', 'tube-analysis', 'maintenance-plan']);
+    invalidateViews(['components', 'dashboard', 'tube-analysis', 'maintenance-plan', 'inventory', 'diagram']);
+  window.refreshWallMode?.();
     return;
   }
   if(key === 'boiler_design_drawings_meta') {
@@ -1276,12 +1278,47 @@ function tubeEvidenceEvents(code) {
   if(typeof tubeHistoryIndex === 'function') return (tubeHistoryIndex().eventsByPosition.get(position) || []).slice();
   return userDB.events.filter(e => tubePositionKey(e.code) === position);
 }
+function inspectionDateWindow(value, precision) {
+  const date = String(value || '').trim();
+  const declared = String(precision || '').trim().toLowerCase();
+  if(isExactInspectionDate(date, declared)) {
+    const start = Date.parse(date + 'T00:00:00.000Z');
+    return { start, end: start + 86400000, precision: 'day', label: date };
+  }
+  const monthly = ['月', 'month', '月精度', '年月', 'yyyy-mm'].includes(declared);
+  if(!monthly && (declared || !/^\d{4}-\d{2}$/.test(date))) return null;
+  if(!/^\d{4}-\d{2}$/.test(date) && !(monthly && isExactInspectionDate(date))) return null;
+  const label = date.slice(0, 7);
+  const start = Date.parse(label + '-01T00:00:00.000Z');
+  if(!Number.isFinite(start)) return null;
+  const next = new Date(start);
+  next.setUTCMonth(next.getUTCMonth() + 1);
+  return { start, end: next.getTime(), precision: 'month', label };
+}
+function tubeServiceEvidence(code) {
+  const key = tubePositionKey(code);
+  const index = typeof tubeHistoryIndex === 'function' ? tubeHistoryIndex() : null;
+  const replacements = index?.replacementsByPosition?.get(key) || (index ? [] : userDB.replacements.filter(r => [r.oldCode, r.newCode].some(c => c && tubePositionKey(c) === key)));
+  const all = tubeEvidenceEvents(code);
+  let boundary = null;
+  for(const record of replacements) {
+    const window = inspectionDateWindow(record.date, record.datePrecision);
+    if(!window) { boundary = { uncertain: true }; break; }
+    if(!boundary || window.end > boundary.end || (window.end === boundary.end && window.start < boundary.start)) boundary = window;
+  }
+  const current = [], pending = [], historical = [];
+  for(const event of all) {
+    if(!boundary) { current.push(event); continue; }
+    const window = inspectionDateWindow(event.date, event.datePrecision);
+    if(boundary.uncertain || !window) pending.push(event);
+    else if(window.start >= boundary.end) current.push(event);
+    else if(window.end <= boundary.start) historical.push(event);
+    else pending.push(event);
+  }
+  return { current, pending, historical, boundary };
+}
 function currentTubeEvents(code) {
-  const position = tubePositionKey(code);
-  const installed = typeof tubeHistoryIndex === 'function' ? tubeHistoryIndex().installedByPosition.get(position) : userDB.replacements
-    .filter(r => tubePositionKey(r.oldCode) === position || tubePositionKey(r.newCode) === position)
-    .map(r => String(r.date || '')).filter(Boolean).sort().pop();
-  return installed ? tubeEvidenceEvents(code).filter(e => String(e.date).localeCompare(installed) >= 0) : tubeEvidenceEvents(code);
+  return tubeServiceEvidence(code).current;
 }
 function eventBoiler(record) {
   return normalizeBoiler(record?.boiler) || getBoilerFromCode(record?.code);
@@ -1762,12 +1799,13 @@ function exportCSV() {
   const codeQuery = getDmCodeQuery();
   const typeFilter = getDmTypeFilter();
   const dateRange = getDmDateFilter();
-  let csvContent = '\uFEFF' + EVENT_CSV_COLUMNS.join(',') + '\n';
+  const metadata = ['检修批次', '来源ID', '日期精度', '检测结果', '测点管型'];
+  let csvContent = '\uFEFF' + [...EVENT_CSV_COLUMNS, ...metadata].join(',') + '\n';
   userDB.events.filter(e => dmDateInScope(e.date, dateRange) && dmTypeInScope(e.type) && dmRowInScope(eventBoiler(e), [e.code], filter, sys, codeQuery)).forEach(e => {
-    csvContent += ['事件', eventBoiler(e), e.date, e.code, e.spec, e.material, e.thickness, e.hardness, e.type, '', e.desc].map(csvEscape).join(',') + '\n';
+    csvContent += ['事件', eventBoiler(e), e.date, e.code, e.spec, e.material, e.thickness, e.hardness, e.type, '', e.desc, e.batch, e.sourceId, e.datePrecision, e.inspectionResult, e.pipeType].map(csvEscape).join(',') + '\n';
   });
   if(!typeFilter) userDB.replacements.filter(r => dmDateInScope(r.date, dateRange) && dmRowInScope(replacementBoiler(r), [r.oldCode, r.newCode], filter, sys, codeQuery)).forEach(r => {
-    csvContent += ['更换', replacementBoiler(r), r.date, r.oldCode, '', '', '', '', r.reason, r.newCode, r.reason].map(csvEscape).join(',') + '\n';
+    csvContent += ['更换', replacementBoiler(r), r.date, r.oldCode, '', '', '', '', r.reason, r.newCode, r.reason, r.batch, r.sourceId, r.datePrecision, '', ''].map(csvEscape).join(',') + '\n';
   });
   const scope = (filter === 'all' ? '全厂' : `${filter}号机组`) + (typeFilter ? `_${typeFilter.replace(/[\\/:*?"<>|]/g, '')}` : '');
   downloadBlob(`锅炉寿命数据_${scope}_${new Date().toISOString().slice(0,10)}.csv`, csvContent, 'text/csv;charset=utf-8;');
@@ -1843,7 +1881,7 @@ function importLifecycleRows(rawRows, options = {}) {
     if (category === '事件' || category === 'event') {
       const eventRecord = { boiler: rowBoiler, code, spec, material, thickness, hardness, type: typeOrReason, date, desc, ts };
       const sourceId = sourceValue(cols, '来源ID');
-      if(sourceId) Object.assign(eventRecord, { sourceId, batch: sourceValue(cols, '检修批次'), datePrecision: sourceValue(cols, '日期精度'), inspectionResult: sourceValue(cols, '检测结果') });
+      Object.assign(eventRecord, { sourceId, batch: sourceValue(cols, '检修批次'), datePrecision: sourceValue(cols, '日期精度'), inspectionResult: sourceValue(cols, '检测结果'), pipeType: sourceValue(cols, '测点管型') });
       /* 同来源ID=同一条源记录：内容一致按幂等跳过，描述等文本有变化就原位更新（换包迁移不产生重复） */
       if (sourceId) {
         const sameSourceIdx = userDB.events.findIndex(e => e.sourceId === sourceId);
@@ -1872,7 +1910,7 @@ function importLifecycleRows(rawRows, options = {}) {
     } else if (category === '更换' || category === 'replacement') {
       const replacementBoiler = rowBoiler;
       if (!isReplacementExist(replacementBoiler, code, relatedCode, date, typeOrReason)) {
-          userDB.replacements.push({ boiler: replacementBoiler, oldCode: code, newCode: relatedCode, reason: typeOrReason, date, ts });
+          userDB.replacements.push({ boiler: replacementBoiler, oldCode: code, newCode: relatedCode, reason: typeOrReason, date, ts, datePrecision: sourceValue(cols, '日期精度'), batch: sourceValue(cols, '检修批次'), sourceId: sourceValue(cols, '来源ID') });
           stats.addedReplacementTs.push(ts);
 
           const 报废desc = `更换为新管 ${relatedCode}，原因：${typeOrReason}`;
@@ -2026,6 +2064,7 @@ const MATERIAL_LIBRARY_KEY = 'boiler_material_library';
 const MATERIAL_COMPONENT_BY_TAB = { ww:'炉膛水冷壁', rsh:'顶棚过热器', wsh:'包墙过热器', lsh:'低温过热器', psh:'全大屏过热器', 'hsh-p':'屏式过热器', hsh:'高温过热器', lrh:'低温再热器', hrh:'高温再热器', eco:'省煤器' };
 const MATERIAL_COLUMNS = ['部件名称','系统代码','分段/位置','结构形式','规格型号','管径','壁厚','材质','库存根数','库存总长度(m)','预留位置','备注'];
 const MATERIAL_LIBRARY = [
+  ...['51', '54'].map(diameter => ({ component: '高温过热器', sys: 'GGRQ', position: `出口集箱侧蛇形管 T91 · Φ${diameter}×11`, shape: '蛇形管', spec: `Φ${diameter}×11`, diameter, wallThickness: '11', material: 'SA-213T91', stockQty: '', totalLengthM: '', reserveLocation: '', remark: '148M211-0 分段基准与 2026 年 1 号机 C 修记录；规格材质已登记，限值待提供批准依据。' })),
   { component:'省煤器', sys:'SMQ', position:'1 省煤器蛇形管', shape:'蛇形管', spec:'Φ51×6', diameter:'51', wallThickness:'6', material:'SA-210C', inUseQty:'', stockQty:'', totalLengthM:'', reserveLocation:'', remark:'第47页序号1；直管附加壁厚0.6mm，弯管附加壁厚1.7475mm' },
   { component:'省煤器', sys:'SMQ', position:'2 省煤器吊挂管', shape:'直管', spec:'Φ60×9', diameter:'60', wallThickness:'9', material:'SA-210C', inUseQty:'', stockQty:'', totalLengthM:'', reserveLocation:'', remark:'第47页序号2；直管附加壁厚0.9mm，弯管附加壁厚1.872mm' },
   { component:'省煤器', sys:'SMQ', position:'3 省煤器至锅筒连接管', shape:'连接管', spec:'Φ159×18', diameter:'159', wallThickness:'18', material:'20G', inUseQty:'', stockQty:'', totalLengthM:'', reserveLocation:'', remark:'第47页序号3；直管附加壁厚1.4mm，弯管附加壁厚3.11mm' },
@@ -2812,6 +2851,31 @@ function formatDashboardWarningsForPrompt() {
     ? `${getDashboardUnitLabel()}视角：\n` + warnings.map(item => `[${item.level}] ${item.code} ${item.text} (${item.source})`).join('\n')
     : `${getDashboardUnitLabel()}当前未发现需要展示的预警。`;
 }
+function isTubeInspectionEvidence(event) {
+  return !/报废|安装|投运|换管|更换|计划/.test(String(event.type || '')) && !/^计划项[：:]/.test(String(event.desc || '').trim());
+}
+function latestTubeThickness(code) {
+  return cachedTubeData(JSON.stringify(['thickness-snapshot', normalizedTubeCode(code)]), () => {
+    const { current, pending } = tubeServiceEvidence(code);
+    const read = events => events.filter(e => sameTubeMeasurement(e.code, code) && isTubeInspectionEvidence(e)).flatMap(e => {
+      const val = positiveThickness(e.thickness) ?? positiveThickness(String(e.desc || '').match(/(?:壁厚|减薄至|厚度)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*mm/i)?.[1]);
+      if(val === null) return [];
+      const window = inspectionDateWindow(e.date, e.datePrecision);
+      return [{ val, window, dateStr: window?.label || e.date || '', datePrecision: window?.precision === 'month' ? '月' : window ? '日' : '',
+        batch: e.batch || '', sourceId: e.sourceId || '', ts: e.ts ?? null, source: '检修实测', event: e }];
+    });
+    const observations = read(current);
+    const ordered = observations.filter(p => p.window);
+    const review = read(pending).concat(observations.filter(p => !p.window));
+    if(!ordered.length) return { point: null, review };
+    const start = ordered.reduce((latest, p) => Math.max(latest, p.window.start), -Infinity);
+    const candidates = ordered.filter(p => p.window.end > start);
+    const point = candidates.reduce((a,b) => b.val < a.val ? b : a);
+    const overlapping = new Set(candidates.map(p => p.dateStr)).size > 1;
+    return { point: { ...point, observations: candidates, overlapping,
+      source: candidates.length === 1 ? point.source : overlapping ? '检修实测（日期范围重叠，取最小值）' : '检修实测（同一日期口径取最小值）' }, review };
+  });
+}
 function extractThicknessData(code, options = {}) {
   const includeSystem = options.includeSystem !== false;
   const cache = typeof getTubeDataCache === 'function' ? getTubeDataCache() : null;
@@ -3398,6 +3462,18 @@ function positiveThickness(value) {
   const number = Number(value);
   return Number.isFinite(number) && number > 0 ? number : null;
 }
+const MATERIAL_LIMIT_FIELDS = { straightLimit: '直管限值(mm)', bendLimit: '弯管外侧限值(mm)', hardnessMin: '硬度下限(HB)', hardnessMax: '硬度上限(HB)', limitBasis: '限值依据' };
+function materialLimitError(item) {
+  const filled = key => String(item[key] ?? '').trim() !== '';
+  const keys = ['straightLimit', 'bendLimit', 'hardnessMin', 'hardnessMax'];
+  if(!keys.some(filled)) return '';
+  if(!String(item.limitBasis || '').trim()) return '填写限值时必须注明依据（文件编号、版本或页码）';
+  if(specPairs(item.spec).length !== 1 || materialAliases(item.material).length !== 1 || !ALL_CODE_SYSTEMS.some(row => row.sys === item.sys)) return '限值必须对应单一系统、规格及材质';
+  const nominal = Number(specPairs(item.spec)[0].wall);
+  if(keys.some(key => filled(key) && (positiveThickness(item[key]) === null || Number(item[key]) > (key.startsWith('hardness') ? 600 : nominal)))) return '壁厚限值须大于零且不超过名义壁厚；硬度限值须大于零且不超过 600 HB';
+  if(filled('hardnessMin') !== filled('hardnessMax') || (filled('hardnessMin') && Number(item.hardnessMin) >= Number(item.hardnessMax))) return '硬度须同时提供有效上、下限，且下限小于上限';
+  return '';
+}
 function materialTheoryForItem(item) {
   const size = parseSpecSize(item.spec);
   const diameter = positiveThickness(item.diameter || size.diameter);
@@ -3407,7 +3483,14 @@ function materialTheoryForItem(item) {
     rule.sys === item.sys && Number(rule.diameter) === diameter && Number(rule.wall) === nominalWall &&
     materials.length === 1 && materialAliases(rule.material).includes(materials[0]));
   const rule = matches.length === 1 ? matches[0] : null;
-  return { ...item, nominalWall, straight: positiveThickness(rule?.straight), bend: positiveThickness(rule?.bend),
+  const valid = !materialLimitError(item);
+  const manualStraight = valid ? positiveThickness(item.straightLimit) : null;
+  const manualBend = valid ? positiveThickness(item.bendLimit) : null;
+  const designBasis = rule ? `材料库设计理论厚度表 · 序号 ${rule.no}` : '';
+  return { ...item, nominalWall, straight: manualStraight ?? positiveThickness(rule?.straight), bend: manualBend ?? positiveThickness(rule?.bend),
+    straightBasis: manualStraight !== null ? item.limitBasis : designBasis, bendBasis: manualBend !== null ? item.limitBasis : designBasis,
+    hardnessLimit: valid && positiveThickness(item.hardnessMin) !== null && positiveThickness(item.hardnessMax) !== null
+      ? { low: Number(item.hardnessMin), high: Number(item.hardnessMax), source: item.limitBasis, label: '材料库硬度限值', formal: true } : null,
     theoryMatched: Boolean(rule), theoryRule: rule, theoryZone: rule?.zone || '',
     pressure: rule?.pressure ?? null, temperature: rule?.temperature ?? null, bendRadius: rule?.bendRadius ?? null };
 }
@@ -3415,7 +3498,7 @@ function getMaterialLibrary() {
   const saved = JSON.parse(localStorage.getItem(MATERIAL_LIBRARY_KEY) || '[]');
   const merged = new Map();
   MATERIAL_LIBRARY.forEach(item => merged.set(materialKey(item), item));
-  const standardBySampleNo = new Map(MATERIAL_LIBRARY.map(item => [`${item.sys}|${materialSampleNo(item)}`, item]));
+  const standardBySampleNo = new Map(MATERIAL_LIBRARY.filter(item => materialSampleNo(item)).map(item => [`${item.sys}|${materialSampleNo(item)}`, item]));
   saved.filter(item => !isLegacyMaterialRow(item)).forEach(item => {
     const standard = standardBySampleNo.get(`${String(item.sys || '').toUpperCase()}|${materialSampleNo(item)}`);
     if(standard) {
@@ -3438,7 +3521,8 @@ function saveMaterialLibrary(items, options = {}) {
   const beforeRows = getMaterialLibrary();
   localStorage.setItem(MATERIAL_LIBRARY_KEY, JSON.stringify(items));
   queueCloudStorageSave(MATERIAL_LIBRARY_KEY, items);
-  invalidateViews(['components', 'dashboard', 'tube-analysis', 'maintenance-plan']);
+  invalidateViews(['components', 'dashboard', 'tube-analysis', 'maintenance-plan', 'inventory', 'diagram']);
+  window.refreshWallMode?.();
   try {
     const beforeMap = new Map(beforeRows.map(item => [materialKey(item), item]));
     const afterMap = new Map((Array.isArray(items) ? items : []).map(item => [materialKey(item), item]));
@@ -3462,7 +3546,8 @@ function saveMaterialLibrary(items, options = {}) {
 function materialRowToCSV(item) {
   return [
     item.component, item.sys, item.position, item.shape, item.spec, item.diameter, item.wallThickness,
-    item.material, item.stockQty, item.totalLengthM, item.reserveLocation, item.remark
+    item.material, item.stockQty, item.totalLengthM, item.reserveLocation, item.remark,
+    ...Object.keys(MATERIAL_LIMIT_FIELDS).map(key => item[key])
   ].map(csvEscape).join(',');
 }
 function materialCSVToItem(cols) {
@@ -3485,12 +3570,12 @@ function materialCSVToItem(cols) {
   };
 }
 function downloadMaterialCSVTemplate() {
-  const header = '\uFEFF' + MATERIAL_COLUMNS.join(',');
+  const header = '\uFEFF' + [...MATERIAL_COLUMNS, ...Object.values(MATERIAL_LIMIT_FIELDS)].join(',');
   const examples = getMaterialLibrary().slice(0, 6).map(materialRowToCSV).join('\n');
   downloadBlob('受热面材料库_维护模板.csv', `${header}\n${examples}`, 'text/csv;charset=utf-8;');
 }
 function exportMaterialCSV() {
-  const header = '\uFEFF' + MATERIAL_COLUMNS.join(',');
+  const header = '\uFEFF' + [...MATERIAL_COLUMNS, ...Object.values(MATERIAL_LIMIT_FIELDS)].join(',');
   const rows = getMaterialLibrary().map(materialRowToCSV).join('\n');
   downloadBlob(`受热面材料库_${new Date().toISOString().slice(0,10)}.csv`, `${header}\n${rows}`, 'text/csv;charset=utf-8;');
 }
@@ -3502,9 +3587,20 @@ function importMaterialRows(rawRows, options = {}) {
   for(let i = 1; i < rows.length; i++) {
     const cols = (Array.isArray(rows[i]) ? rows[i] : []).map(item => String(item ?? ''));
     if(cols.every(cell => cell.trim() === '')) continue;
-    const item = materialCSVToItem(cols);
+    const headers = rows[0].map(value => String(value ?? '').replace(/^\uFEFF/, '').trim());
+    const byHeader = MATERIAL_COLUMNS.every(name => headers.includes(name));
+    const item = materialCSVToItem(byHeader ? MATERIAL_COLUMNS.map(name => cols[headers.indexOf(name)]) : cols);
     if(!item.component || !item.spec || !item.material) continue;
-    merged.set(materialKey(item), item);
+    const old = merged.get(materialKey(item));
+    const limits = {};
+    for(const [key, name] of Object.entries(MATERIAL_LIMIT_FIELDS)) {
+      if(byHeader && headers.includes(name)) limits[key] = (cols[headers.indexOf(name)] || '').trim();
+    }
+    const next = { ...old, ...item, ...limits };
+    const problem = materialLimitError(next);
+    if(problem) { stats.errors.push(`第 ${i+1} 行：${problem}`); continue; }
+    if(Object.keys(limits).length && (Object.values(limits).some(Boolean) || old?._edited)) next._edited = true;
+    merged.set(materialKey(item), next);
     stats.imported++;
   }
   saveMaterialLibrary([...merged.values()], { reason: 'import', fileName: options.fileName || '' });
@@ -3548,6 +3644,8 @@ function openEditMaterialStock(encodedKey) {
       <div class="form-group"><label>规格型号</label><input type="text" id="ms-spec" value="${escapeHTML(String(item.spec ?? ''))}" placeholder="例: Φ63.5×7.5（多种用、分隔）" oninput="syncMaterialEditSpec()" /></div>
       <div class="form-group"><label>管径 / 壁厚(mm)（由规格自动识别）</label><input type="text" id="ms-size-preview" readonly style="opacity:.75;" value="${escapeHTML(materialEditSpecPreview(item.spec))}" /></div>
       <div class="form-group"><label>材质</label><input type="text" id="ms-material" value="${escapeHTML(String(item.material ?? ''))}" placeholder="例: SA-210C" /></div>
+      <p class="data-edit-sub">限值只录入已有批准依据；留空保留材料库设计值或待核状态。</p>
+      ${Object.entries(MATERIAL_LIMIT_FIELDS).map(([key, label]) => `<div class="form-group"><label for="ms-${key}">${label}</label><input id="ms-${key}" type="text" value="${escapeHTML(String(item[key] ?? ''))}" /></div>`).join('')}
       <div class="form-group"><label>库存根数</label><input type="text" id="ms-stock" value="${escapeHTML(String(item.stockQty ?? ''))}" placeholder="例: 120（可留空）" /></div>
       <div class="form-group"><label>库存总长度(m)</label><input type="text" id="ms-length" value="${escapeHTML(String(item.totalLengthM ?? ''))}" placeholder="例: 360（可留空）" /></div>
       <div class="form-group"><label>预留位置</label><input type="text" id="ms-reserve" value="${escapeHTML(String(item.reserveLocation ?? ''))}" placeholder="例: 1号库房B区" /></div>
@@ -3589,6 +3687,13 @@ function saveMaterialStockEdit(encodedKey) {
   const library = getMaterialLibrary();
   const index = library.findIndex(item => materialKey(item) === key);
   if(index < 0) { showToast('没有找到这条材料记录，可能已被重新导入覆盖。', 'warn'); return; }
+  for(const key of Object.keys(MATERIAL_LIMIT_FIELDS)) fields[key] = (document.getElementById('ms-' + key)?.value ?? library[index][key] ?? '').trim();
+  const problem = materialLimitError(fields);
+  if(problem) { showToast(problem, 'warn'); return; }
+  const original = library[index];
+  if((original.sys !== fields.sys || original.spec !== fields.spec || normalizeMaterial(original.material) !== normalizeMaterial(fields.material)) && Object.keys(MATERIAL_LIMIT_FIELDS).some(key => original[key] && original[key] === fields[key])) {
+    showToast('规格或材质已改变。请先清除旧限值并核对新依据，不能沿用原限值。', 'warn'); return;
+  }
   const size = parseSpecSize(fields.spec);
   const next = library.map((item, i) => i === index
     ? { ...item, ...fields, diameter: size.diameter || '', wallThickness: size.wallThickness || '', _edited: true }
@@ -5079,12 +5184,14 @@ function resolveMaterialTheoryThickness(code, pipeType) {
   if(cache?.derived.has(cacheKey)) return cache.derived.get(cacheKey);
   const inventory = validateCodeAgainstMatrix(code)?.row;
   const component = matchComponentFromCode(code);
-  const lifecycle = findLifecycleEntry(code);
-  const evidence = typeof tubeHistoryIndex === 'function' ? (tubeHistoryIndex().eventsByPosition.get(tubePositionKey(code)) || []) : userDB.events;
-  const events = evidence.filter(event => sameTubeMeasurement(event.code, code))
+  const service = tubeServiceEvidence(code);
+  const lifecycle = service.boundary ? null : findLifecycleEntry(code);
+  const events = service.current.filter(event => sameTubeMeasurement(event.code, code) && isTubeInspectionEvidence(event))
     .sort((a,b) => String(b.date).localeCompare(String(a.date)));
-  const localSpec = events.find(event => event.spec)?.spec;
-  const localMaterial = events.find(event => event.material)?.material;
+  const measurement = latestTubeThickness(code).point?.event;
+  const specRecord = measurement?.spec || measurement?.material ? measurement : events.find(event => event.spec || event.material);
+  const localSpec = specRecord?.spec;
+  const localMaterial = specRecord?.material;
   const spec = localSpec || lifecycle?.spec || inventory?.spec || component?.spec || '';
   // Explicit tube metadata takes precedence over multi-spec component descriptions.
   const material = localMaterial || extractMaterialHint(localSpec || lifecycle?.spec) || inventory?.mat || component?.mat || '';
@@ -5099,7 +5206,7 @@ function resolveMaterialTheoryThickness(code, pipeType) {
     Number(item.diameter) === Number(sizes[0].diameter) && Number(item.wallThickness) === Number(sizes[0].wall) &&
     materialAliases(item.material).length === 1 && materialAliases(item.material)[0] === materials[0]) : [];
   const selected = candidates.length === 1 ? candidates[0] : null;
-  const requestedType = pipeType ?? events.find(event => event.pipeType)?.pipeType ?? lifecycle?.pipeType ?? (selected?.shape === '直管' ? 'straight' : '');
+  const requestedType = pipeType || measurement?.pipeType || specRecord?.pipeType || lifecycle?.pipeType || (selected?.shape === '直管' ? 'straight' : '');
   const normalizedType = ['straight', '直管'].includes(requestedType) ? 'straight' : ['bend', '弯管外侧'].includes(requestedType) ? 'bend' : null;
   const straight = positiveThickness(selected?.straight), bend = positiveThickness(selected?.bend);
   const threshold = normalizedType === 'straight' ? straight : normalizedType === 'bend' ? bend : null;
@@ -5107,7 +5214,8 @@ function resolveMaterialTheoryThickness(code, pipeType) {
   const info = { matched: Boolean(selected && threshold !== null), pipeType: normalizedType, threshold,
     nominalWall: selected?.nominalWall ?? (sizes.length === 1 ? positiveThickness(sizes[0].wall) : null), straight, bend,
     source: selected ? `材料库：${selected.sampleName || selected.position} · ${selected.spec} · ${selected.material}` : reason,
-    reason, material: selected?.material || material, spec: selected?.spec || spec, rule: selected || false, meta };
+    basis: normalizedType === 'straight' ? selected?.straightBasis || '' : normalizedType === 'bend' ? selected?.bendBasis || '' : '',
+    reason, material: selected?.material || material, spec: selected?.spec || spec, rule: selected || false, row: selected, meta };
   if(cache) cache.derived.set(cacheKey, info);
   return info;
 }
@@ -5325,6 +5433,16 @@ function getHardnessMaterialRef(material) {
     if(HARDNESS_MATERIAL_REFERENCE[i].match.test(text)) return HARDNESS_MATERIAL_REFERENCE[i];
   }
   return null;
+}
+function getTubeHardnessLimit(code, material, spec) {
+  const info = resolveMaterialTheoryThickness(code, selectedTubePipeType(code));
+  const label = material || info.material;
+  const grades = materialAliases(label);
+  const sameGrade = grades.length === 1 && grades[0] === materialAliases(info.material)[0];
+  const specKey = value => specPairs(value).map(pair => `${Number(pair.diameter)}x${Number(pair.wall)}`).join('|');
+  if(sameGrade && (!spec || specKey(spec) === specKey(info.spec)) && info.rule?.hardnessLimit) return info.rule.hardnessLimit;
+  const ref = grades.length === 1 ? getHardnessMaterialRef(label) : null;
+  return ref ? { ...ref, formal: false, source: '材质典型硬度参考（非验收限值）' } : null;
 }
 function hardnessPriorHint(code) {
   const material = getTubeMaterialText(code);

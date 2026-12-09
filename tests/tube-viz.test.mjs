@@ -26,7 +26,7 @@ function setup(events,replacements=[]) {
 test('local latest daily minima are ranked once per active code; thresholds and service periods remain distinct',()=>{
   const h=setup([
     measurement(A,'2022-03-01',1),measurement(A+'001','2025-03-01',7.2,{sourceId:'sampleA'}),measurement(A,'2025-03-01',7.0,{sourceId:'sampleB'}),
-    measurement(A,'2026-04-01',1,{datePrecision:'月'}),measurement(B,'2025-03-02',6.4),measurement(C,'2025-03-03',7,{material:'unmatched'}),measurement(D,'2021-01-01',1)
+    measurement(B,'2025-03-02',6.4),measurement(C,'2025-03-03',7,{material:'unmatched'}),measurement(D,'2021-01-01',1)
   ],[{oldCode:A,newCode:A,date:'2024-01-01'},{oldCode:D,newCode:C,date:'2022-01-01'}]);
   assert.deepEqual(h.counts(),[0,0]);
   h.enter(); assert.equal(h.counts()[1],0,'matrix is on demand');

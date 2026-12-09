@@ -65,7 +65,7 @@
       .filter(Boolean)
       .sort((a, b) => a.ms - b.ms);
     const matText = hardness.at(-1)?.material || (typeof getTubeMaterialText === 'function' ? getTubeMaterialText(code) : '') || thresholdInfo?.row?.material || '';
-    const hardnessRef = typeof getHardnessMaterialRef === 'function' ? getHardnessMaterialRef(matText) : null;
+    const hardnessRef = typeof getTubeHardnessLimit === 'function' ? getTubeHardnessLimit(code, matText) : (typeof getHardnessMaterialRef === 'function' ? getHardnessMaterialRef(matText) : null);
 
     /* 轨 4：缺陷与关键事件节点 */
     const nodes = [];
@@ -83,28 +83,33 @@
     replacements.forEach(r => nodes.push({ date: r.date, ms: r.ms, kind: 'replace', label: '换管', desc: `更换登记 · ${r.reason}` }));
     nodes.sort((a, b) => a.ms - b.ms);
 
-    /* 轨 1：超温按月脉冲（仅在已有共享证据时切片，绝不假定 0 超温） */
+    /* 轨 1：超温按月脉冲（仅在已有共享证据时按北京时间 UTC+8 切片，绝不假定 0 超温） */
     const otMonthly = [];
     let otStatus = 'pending';
     if (thermalEvidence) {
-      otStatus = thermalEvidence.status || 'no-records';
-      const intervals = thermalEvidence.summary?.intervals || thermalEvidence.areaSummary?.intervals || [];
+      const payload = thermalEvidence.evidence || thermalEvidence;
+      otStatus = thermalEvidence.status || payload.status || 'no-records';
+      const intervals = payload.areaSummary?.intervals || payload.summary?.intervals || [];
       if (intervals.length) {
+        const BJT = 8 * 3600000;
         const byMonth = new Map();
         intervals.forEach(iv => {
           const s = Number(iv.startAt), e = Number(iv.endAt);
           if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return;
-          const d = new Date(s);
-          let cur = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+          const d = new Date(s + BJT);
+          let cur = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) - BJT;
           while (cur < e) {
-            const next = Date.UTC(new Date(cur).getUTCFullYear(), new Date(cur).getUTCMonth() + 1, 1);
+            const cd = new Date(cur + BJT);
+            const next = Date.UTC(cd.getUTCFullYear(), cd.getUTCMonth() + 1, 1) - BJT;
             const overlap = Math.min(e, next) - Math.max(s, cur);
             if (overlap > 0) byMonth.set(cur, (byMonth.get(cur) || 0) + overlap);
             cur = next;
           }
         });
         [...byMonth.entries()].sort((a, b) => a[0] - b[0]).forEach(([ms, dur]) => {
-          otMonthly.push({ ms, label: formatMonth(ms), hours: dur / 3600000 });
+          const d = new Date(ms + BJT);
+          const label = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+          otMonthly.push({ ms: ms + 15 * 86400000, label, hours: dur / 3600000 });
         });
       }
     }

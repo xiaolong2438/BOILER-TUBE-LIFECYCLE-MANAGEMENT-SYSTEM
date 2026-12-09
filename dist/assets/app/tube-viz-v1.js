@@ -42,10 +42,12 @@
     return cachedTubeData('tube-viz:margin:' + state.unit, () => {
       const known = [], unknown = [];
       for (const code of activeServiceCodes()) {
-        const point = extractThicknessData(code, { includeSystem: false }).at(-1);
+        const snapshot = latestTubeThickness(code);
+        const point = snapshot.point || snapshot.review[0];
         if (!point) continue;
-        const info = resolveMaterialTheoryThickness(code, selectedTubePipeType(code));
-        const warning = assessReplacementWarning(point.val, info);
+        const trusted = resolveMaterialTheoryThickness(code, selectedTubePipeType(code));
+        const info = snapshot.point ? trusted : { ...trusted, matched: false, threshold: null, reason: '日期或换管先后待核实' };
+        const warning = assessReplacementWarning(snapshot.point?.val, info);
         (Number.isFinite(warning.margin) ? known : unknown).push({ code, point, info, warning });
       }
       known.sort((a,b) => a.warning.margin - b.warning.margin || a.code.localeCompare(b.code));
@@ -77,7 +79,7 @@
         const latestGroup = records.filter(r => r.date === latestDate);
         const latestRec = latestGroup[latestGroup.length - 1];
         const material = latestRec.material || getTubeMaterialText(code) || resolveMaterialTheoryThickness(code, selectedTubePipeType(code))?.row?.material || '';
-        const ref = getHardnessMaterialRef(material);
+        const ref = typeof getTubeHardnessLimit === 'function' ? getTubeHardnessLimit(code, material, latestRec.spec) : getHardnessMaterialRef(material);
         const firstVal = records[0].val;
         const delta = records.length >= 2 ? latestRec.val - firstVal : null;
         if (!ref) {
@@ -87,7 +89,8 @@
         const high = latestRec.val > ref.high;
         const low = latestRec.val < ref.low;
         const status = high ? 'high' : low ? 'low' : 'normal';
-        const label = high ? `超上限 +${Math.round(latestRec.val - ref.high)} HB` : low ? `偏低软化 -${Math.round(ref.low - latestRec.val)} HB` : '材质区间内';
+        const suffix = ref.formal ? '' : '（参考）';
+        const label = high ? `超上限 +${Math.round(latestRec.val - ref.high)} HB${suffix}` : low ? `偏低软化 -${Math.round(ref.low - latestRec.val)} HB${suffix}` : (ref.formal ? '限值区间内' : '材质参考内');
         const deviation = high ? latestRec.val - ref.high : low ? ref.low - latestRec.val : 0;
         const edgeGap = Math.min(latestRec.val - ref.low, ref.high - latestRec.val);
         known.push({ code, val: latestRec.val, date: latestDate, datePrecision: latestRec.datePrecision, material, ref, status, label, deviation, edgeGap, delta, records, latestGroup });
@@ -356,8 +359,10 @@
   function quadrantChart() {
     const allPts = filteredDecisionPoints();
     const counts = allPts.reduce((acc, p) => (acc[p.zone]++, acc), { 'replace-now': 0, 'inspect-priority': 0, watch: 0, safe: 0 });
+    const pending = filteredMargins().unknown;
+    const pendingHtml = pending.length ? `<details class="tv-detail" ${!allPts.length ? 'open' : ''}><summary>有测厚、暂不能计算裕量：${pending.length} 根</summary><div class="tv-scroll"><table class="tv-matrix"><thead><tr><th>管段</th><th>实测 / 日期</th><th>待核原因</th></tr></thead><tbody>${pending.slice(0, 25).map(({code,point,info}) => `<tr><td>${button('profile',code,code)}</td><td>${mm(point.val)} mm · ${h(point.dateStr)}${point.datePrecision === '月' ? '（月精度）' : ''}</td><td>${h(info.reason)}</td></tr>`).join('')}</tbody></table></div>${pending.length > 25 ? '<p>仅预览前 25 根；完整清单见「壁厚裕量排序 → 不可判定」或加入报告。</p>' : ''}</details>` : '';
     if (!allPts.length) {
-      return `<h4>四维换管决策象限图 · 壁厚裕量 × 多维劣化压力</h4><p class="tv-note">横轴为当前服役期日精度实测壁厚裕量（mm），纵轴由硬度超界幅度与确认/待核缺陷合成；未匹配理论下限的管段不绘入象限。</p><p class="tv-empty">当前筛选范围没有可定位裕量的实测管段。</p>`;
+      return `<h4>四维换管决策象限图 · 壁厚裕量 × 多维劣化压力</h4><p class="tv-note">横轴为当前服役期检修实测裕量（mm）。月精度可用于静态比较，不参与寿命拟合。</p><p class="tv-empty">当前筛选范围没有可计算裕量的管段。</p>${pendingHtml}`;
     }
     const zonePts = state.qZone === 'all' ? allPts
       : state.qZone === 'risk' ? allPts.filter(p => p.zone !== 'safe')
@@ -483,7 +488,8 @@
         <span class="tv-note" style="margin:0 0 0 auto;">当前显示 ${visiblePts.length} 根${clusterCount ? `（含 ${clusterCount} 个密集聚合簇）` : ''}${hiddenOut ? ` · 视野外 ${hiddenOut} 根` : ''}</span>
       </div>
       <div class="tv-quad-wrap">${svg}</div>
-      ${selectedCluster ? quadrantClusterDetail(selectedCluster) : selected ? quadrantDetail(selected) : ''}`;
+      ${selectedCluster ? quadrantClusterDetail(selectedCluster) : selected ? quadrantDetail(selected) : ''}
+      ${pendingHtml}`;
   }
   function report() {
     const scope = unitName()+' · '+surfaceName()+' · '+(

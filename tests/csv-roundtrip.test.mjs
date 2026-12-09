@@ -46,7 +46,7 @@ test('CSV导出再导入保留引号、逗号、换行及空行描述，不拆�
   h.readCSV(h.exported());
   assert.equal(h.imported().length, 2, '一条多行描述仍应只导入一条记录');
   assert.equal(h.imported()[1][10], desc);
-  assert.equal(h.imported()[1].length, 11);
+  assert.equal(h.imported()[1].length, 16);
 });
 
 test('未闭合引号的CSV不会把截断数据导入台账', () => {
