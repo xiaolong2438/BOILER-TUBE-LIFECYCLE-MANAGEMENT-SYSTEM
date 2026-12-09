@@ -41,9 +41,16 @@ check("dist 与源码一致（sync-dist --check 退出码为 0）", () => {
   assert.match(stdout, /一致/);
 });
 
-check("两个入口页面与源码逐字节相同", () => {
-  assert.ok(read("dist/index.html").equals(read("炉管全生命周期管理系统.html")), "dist/index.html 与源页面不一致");
-  assert.ok(read("dist/login.html").equals(read("login.html")), "dist/login.html 与 login.html 不一致");
+check("两个入口页面与源码一致，且自动注入了资源缓存版本戳", () => {
+  const stripStamp = (buf) => buf.toString("utf8")
+    .replace(/<script data-bt-asset-v>window\.__BT_ASSET_V__=\{[^<]*\};<\/script>\n/, "")
+    .replace(/(href|src)="(\.?\/?assets\/[^"?#]+)\?v=[0-9a-f]{8}"/g, '$1="$2"');
+  const distIndex = read("dist/index.html");
+  const distLogin = read("dist/login.html");
+  assert.equal(stripStamp(distIndex), read("炉管全生命周期管理系统.html").toString("utf8"), "dist/index.html 去除版本戳后与源页面不一致");
+  assert.equal(stripStamp(distLogin), read("login.html").toString("utf8"), "dist/login.html 去除版本戳后与 login.html 不一致");
+  assert.match(distIndex.toString("utf8"), /assets\/app\/app-v7\.9\.js\?v=[0-9a-f]{8}/, "dist/index.html 缺少自动缓存版本戳");
+  assert.match(distIndex.toString("utf8"), /window\.__BT_ASSET_V__=/, "dist/index.html 缺少懒加载模块版本映射");
 });
 
 check("assets 全量同步，且 dist 没有残留旧文件", () => {

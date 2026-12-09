@@ -221,7 +221,10 @@ check("部署工作流校验并发布助手资源", () => {
 /* ---------------- 7. dist 产物与源码一致 ---------------- */
 check("dist 产物包含助手资源且与源码同步", () => {
   const distIndex = read("dist/index.html");
-  assert.equal(distIndex, html, "dist/index.html 必须与源码页面完全一致（发布前请重新生成 dist）");
+  const stripped = distIndex
+    .replace(/<script data-bt-asset-v>window\.__BT_ASSET_V__=\{[^<]*\};<\/script>\n/, "")
+    .replace(/(href|src)="(\.?\/?assets\/[^"?#]+)\?v=[0-9a-f]{8}"/g, '$1="$2"');
+  assert.equal(stripped, html, "dist/index.html 去除版本戳后必须与源码页面一致（发布前请重新生成 dist）");
   for (const asset of ["assistant-core-v1.js", "assistant-analysis-v1.js", "assistant-docs-v1.js", "assistant-attachments-v1.js", "assistant-ui-v1.js", "assistant-v1.js", "assistant-v1.css"]) {
     assert.ok(existsSync(resolve(root, "dist/assets/app", asset)), `dist 缺少 ${asset}`);
     assert.equal(read(`dist/assets/app/${asset}`), read(`assets/app/${asset}`), `dist/${asset} 与源码不一致`);

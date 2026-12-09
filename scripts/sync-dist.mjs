@@ -16,7 +16,8 @@
  *   _headers、_routes.json      → dist/（Cloudflare Pages 缓存与 Functions 路由配置）
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, copyFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, copyFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -48,9 +49,42 @@ function sameFile(a, b) {
   return readFileSync(a).equals(readFileSync(b));
 }
 
+function sameBuffer(buf, dst) {
+  if (!existsSync(dst)) return false;
+  return buf.equals(readFileSync(dst));
+}
+
+const srcAssets = join(ROOT, 'assets');
+const dstAssets = join(DIST, 'assets');
+const srcFiles = walk(srcAssets);
+const dstFiles = walk(dstAssets);
+
+/* 按文件内容计算 8 位短哈希，自动写入入口 HTML 的 ?v= 缓存版本戳 */
+const assetHashes = new Map();
+const lazyVersions = {};
+for (const rel of srcFiles) {
+  const key = 'assets/' + rel;
+  const hash = createHash('sha256').update(readFileSync(join(srcAssets, rel))).digest('hex').slice(0, 8);
+  assetHashes.set(key, hash);
+  if (rel.startsWith('app/') && rel.endsWith('.js')) lazyVersions[key] = hash;
+}
+
+function stampHtml(htmlText) {
+  let out = htmlText.replace(/(href|src)="(\.?\/?assets\/[^"?#]+)(?:\?v=[0-9a-f]{8})?"/g, (full, attr, rawPath) => {
+    const norm = rawPath.replace(/^\.\//, '').replace(/^\//, '');
+    const hash = assetHashes.get(norm);
+    return hash ? `${attr}="${rawPath}?v=${hash}"` : full;
+  });
+  if (out.includes('assets/app/lazy-v1.js')) {
+    const versionScript = `<script data-bt-asset-v>window.__BT_ASSET_V__=${JSON.stringify(lazyVersions)};</script>\n`;
+    out = out.replace(/<script\s+src="assets\/app\/lazy-v1\.js(?:\?v=[0-9a-f]{8})?"/, versionScript + '$&');
+  }
+  return Buffer.from(out, 'utf8');
+}
+
 const actions = [];
 
-/* 1. 两个入口页面 */
+/* 1. 两个入口页面（自动注入资源内容哈希版本戳） */
 for (const [from, to] of HTML_PAIRS) {
   const src = join(ROOT, from);
   const dst = join(ROOT, to);
@@ -58,11 +92,12 @@ for (const [from, to] of HTML_PAIRS) {
     actions.push({ kind: 'missing-source', path: from });
     continue;
   }
-  if (sameFile(src, dst)) continue;
+  const stamped = stampHtml(readFileSync(src, 'utf8'));
+  if (sameBuffer(stamped, dst)) continue;
   actions.push({ kind: existsSync(dst) ? 'update' : 'create', path: to, from });
   if (!CHECK_ONLY) {
     mkdirSync(dirname(dst), { recursive: true });
-    copyFileSync(src, dst);
+    writeFileSync(dst, stamped);
   }
 }
 
@@ -83,11 +118,6 @@ for (const name of PAGES_CONFIG_FILES) {
 }
 
 /* 3. assets 目录整体同步 */
-const srcAssets = join(ROOT, 'assets');
-const dstAssets = join(DIST, 'assets');
-const srcFiles = walk(srcAssets);
-const dstFiles = walk(dstAssets);
-
 for (const rel of srcFiles) {
   const src = join(srcAssets, rel);
   const dst = join(dstAssets, rel);

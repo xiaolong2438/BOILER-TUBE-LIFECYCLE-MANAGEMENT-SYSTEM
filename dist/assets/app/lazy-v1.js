@@ -67,7 +67,8 @@
     if (cached) return cached;
     const promise = new Promise((resolve, reject) => {
       const el = global.document.createElement('script');
-      el.src = src;
+      const ver = global.__BT_ASSET_V__ && global.__BT_ASSET_V__[src];
+      el.src = ver && !src.includes('?') ? (src + '?v=' + ver) : src;
       el.async = true;
       el.onload = () => resolve(src);
       el.onerror = () => {
