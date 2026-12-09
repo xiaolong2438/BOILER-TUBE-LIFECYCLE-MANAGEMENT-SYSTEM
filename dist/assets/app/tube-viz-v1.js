@@ -162,6 +162,56 @@
     });
   }
 
+  function pendingConfirmPoints() {
+    return cachedTubeData('tube-viz:quadrant-pending:' + state.unit, () => {
+      const formalSet = new Set(decisionPoints().map(p => p.code));
+      const uMap = new Map(margins().unknown.map(r => [r.code, r]));
+      const hMap = new Map([...hardnessList().known, ...hardnessList().unknown].map(r => [r.code, r]));
+      const defectByCode = new Map();
+      for (const e of userDB.events) {
+        if (!e.code || !inUnit(e.code) || ['报废更换', '安装投运'].includes(e.type)) continue;
+        const code = normalizedTubeCode(e.code);
+        const cur = defectByCode.get(code) || { confirmed: 0, uncertain: 0, keywords: [] };
+        for (const f of classifyInspectionFindings(e)) {
+          if (f.assertion === 'confirmed') { cur.confirmed++; cur.keywords.push(f.keyword); }
+          else if (f.assertion === 'uncertain') { cur.uncertain++; cur.keywords.push('待核:' + f.keyword); }
+        }
+        if (cur.confirmed || cur.uncertain) defectByCode.set(code, cur);
+      }
+      const codes = new Set([...uMap.keys(), ...hMap.keys(), ...defectByCode.keys()]);
+      const pts = [];
+      for (const code of codes) {
+        if (formalSet.has(code)) continue;
+        const mRow = uMap.get(code) || null;
+        const hb = hMap.get(code) || null;
+        const df = defectByCode.get(code) || { confirmed: 0, uncertain: 0, keywords: [] };
+        const hbPressure = hb && hb.deviation > 0 ? Math.min(45, Math.round(hb.deviation * 1.4)) : 0;
+        const dfPressure = Math.min(55, df.confirmed * 28 + df.uncertain * 12);
+        const pressure = Math.min(100, hbPressure + dfPressure);
+        const reasons = [];
+        if (mRow) reasons.push(mRow.info.reason || '待补全材料库正式限值');
+        else reasons.push('缺少当前服役期实测壁厚');
+        if (hb && hb.deviation > 0) reasons.push(`硬度${hb.label}`);
+        else if (hb) reasons.push(`硬度 ${hb.val} HB`);
+        if (df.confirmed > 0) reasons.push(`确认缺陷 ${df.confirmed} 项`);
+        else if (df.uncertain > 0) reasons.push(`待核实 ${df.uncertain} 项`);
+        pts.push({
+          code, sys: surfaceOf(code), margin: null, pressure, pending: true,
+          zone: 'pending-confirm', zoneLabel: '待进一步完善确认区',
+          reasons, mRow, hb, df,
+          radius: 7 + Math.min(10, df.confirmed * 3 + df.uncertain * 1.5 + (hb && hb.deviation > 0 ? 3 : 0))
+        });
+      }
+      pts.sort((a, b) => b.pressure - a.pressure || a.code.localeCompare(b.code));
+      return pts;
+    });
+  }
+
+  function filteredPendingConfirmPoints() {
+    const pts = pendingConfirmPoints();
+    return state.surface ? pts.filter(p => inSurface(p.sys)) : pts;
+  }
+
   function filteredDecisionPoints() {
     const pts = decisionPoints();
     return state.surface ? pts.filter(p => inSurface(p.sys)) : pts;
@@ -311,9 +361,12 @@
       ${pager('page',state.page,list.length)}${selected ? hardnessDetail(selected) : ''}`;
   }
   function quadrantDetail(pt) {
-    const { code, mRow, hb, df, zoneLabel, reasons, pressure } = pt;
+    const { code, mRow, hb, df, zoneLabel, reasons, pressure, pending } = pt;
+    const thickLine = pending
+      ? (mRow ? `壁厚实测 ${h(mRow.point.val)} mm（${h(mRow.point.dateStr)}）· <strong>待完善</strong>（${h(mRow.info.reason || '缺少材料库正式限值')}）` : '壁厚实测：<strong>暂无当前服役期测厚记录</strong>')
+      : `壁厚实测 ${h(mRow.point.val)} mm（${h(mRow.point.dateStr)}）· ${h(pipe(mRow.info))}下限 ${mm(mRow.info.threshold)} mm · 裕量 <strong>${pt.margin >= 0 ? '+' : ''}${mm(pt.margin)} mm</strong>`;
     return `<section class="tv-detail" tabindex="-1" data-tv-detail><h4>${h(code)} · ${h(zoneLabel)}</h4>
-      <p>壁厚实测 ${h(mRow.point.val)} mm（${h(mRow.point.dateStr)}）· ${h(pipe(mRow.info))}下限 ${mm(mRow.info.threshold)} mm · 裕量 <strong>${pt.margin >= 0 ? '+' : ''}${mm(pt.margin)} mm</strong></p>
+      <p>${thickLine}</p>
       <p>多维劣化压力指数：<strong>${pressure}</strong>（${h(reasons.join(' · '))}）${hb ? ` · 硬度 ${hb.val} HB（${h(hb.label)}）` : ''}${df.confirmed || df.uncertain ? ` · 确认缺陷 ${df.confirmed} / 待核 ${df.uncertain}` : ''}</p>
       <div class="tv-controls">${button('profile','打开四轨寿命档案',code)}${button('trend','查看本地预测曲线',code)}${button('clear','清除选择')}</div></section>`;
   }
@@ -325,19 +378,19 @@
       <h4>聚合簇明细 · ${h(cluster.zoneLabel)}（共 ${items.length} 根密集管段）</h4>
       <p class="tv-note">以下管段在当前坐标尺度下位置邻近，已自动聚合避免重叠；点击任意管段可打开单管四轨档案或本地预测。</p>
       <ol start="${state.detailPage * PAGE + 1}">${pageItems.map(p => `<li>
-        <strong>${h(p.code)}</strong> · 裕量 <strong>${p.margin >= 0 ? '+' : ''}${mm(p.margin)} mm</strong> · 压力 ${p.pressure} · ${h(p.reasons.join(' · '))}
+        <strong>${h(p.code)}</strong> · ${p.pending ? '裕量 <strong>待完善</strong>' : `裕量 <strong>${p.margin >= 0 ? '+' : ''}${mm(p.margin)} mm</strong>`} · 压力 ${p.pressure} · ${h(p.reasons.join(' · '))}
         <div class="tv-controls" style="margin:.3rem 0 0;">${button('profile','四轨档案',p.code)}${button('trend','本地预测',p.code)}</div>
       </li>`).join('')}</ol>
       ${pager('detail-page', state.detailPage, items.length)}
       <div class="tv-controls">${button('clear','收起簇明细')}</div>
     </section>`;
   }
-  function clusterQuadrantPoints(pts, sx, sy) {
+  function clusterQuadrantPoints(pts, sx, sy, pendingX) {
     const dense = pts.length > 24;
     const thresholdPx = dense ? 24 : 18;
     const clusters = [];
     for (const p of pts) {
-      const x = sx(p.margin), y = sy(p.pressure);
+      const x = p.pending ? pendingX : sx(p.margin), y = sy(p.pressure);
       let hit = null;
       if (pts.length > 10) {
         for (const c of clusters) {
@@ -423,32 +476,40 @@
 
   function quadrantChart() {
     const allPts = filteredDecisionPoints();
-    const counts = allPts.reduce((acc, p) => (acc[p.zone]++, acc), { 'replace-now': 0, 'inspect-priority': 0, watch: 0, safe: 0 });
+    const pendingPts = filteredPendingConfirmPoints();
+    const combinedPts = allPts.concat(pendingPts);
+    const counts = allPts.reduce((acc, p) => (acc[p.zone]++, acc), { 'replace-now': 0, 'inspect-priority': 0, watch: 0, safe: 0, 'pending-confirm': pendingPts.length });
     const pending = filteredMargins().unknown;
-    const pendingHtml = pending.length ? `<details class="tv-detail" ${!allPts.length ? 'open' : ''}><summary>有测厚、暂不能计算裕量：${pending.length} 根</summary><div class="tv-scroll"><table class="tv-matrix"><thead><tr><th>管段</th><th>实测 / 日期</th><th>待核原因</th></tr></thead><tbody>${pending.slice(0, 25).map(({code,point,info}) => `<tr><td>${button('profile',code,code)}</td><td>${mm(point.val)} mm · ${h(point.dateStr)}${point.datePrecision === '月' ? '（月精度）' : ''}</td><td>${h(info.reason)}</td></tr>`).join('')}</tbody></table></div>${pending.length > 25 ? '<p>仅预览前 25 根；完整清单见「壁厚裕量排序 → 不可判定」或加入报告。</p>' : ''}</details>` : '';
-    if (!allPts.length) {
-      const fallbackSvg = fallbackQuadrantChart(pending);
-      return `<h4>四维换管决策象限图 · 壁厚裕量 × 多维劣化压力</h4><p class="tv-note">${fallbackSvg ? `当前筛选范围有 ${pending.length} 根测厚记录暂缺材料库正式限值，已自动按「实测壁厚 ÷ 名义壁厚（留存率）」生成参考象限图；在「受热面材料库」补录正式限值后将自动切换为正式裕量。` : '横轴为当前服役期检修实测裕量（mm）。月精度可用于静态比较，不参与寿命拟合。'}</p>${fallbackSvg || '<p class="tv-empty">当前筛选范围没有可计算裕量的管段。</p>'}${pendingHtml}`;
+    const pendingHtml = pending.length ? `<details class="tv-detail"><summary>待完善确认明细（含缺限值测厚 ${pending.length} 根）</summary><div class="tv-scroll"><table class="tv-matrix"><thead><tr><th>管段</th><th>实测 / 日期</th><th>待核原因</th></tr></thead><tbody>${pending.slice(0, 25).map(({code,point,info}) => `<tr><td>${button('profile',code,code)}</td><td>${mm(point.val)} mm · ${h(point.dateStr)}${point.datePrecision === '月' ? '（月精度）' : ''}</td><td>${h(info.reason)}</td></tr>`).join('')}</tbody></table></div>${pending.length > 25 ? '<p>仅预览前 25 根；完整清单见「壁厚裕量排序 → 不可判定」或点击图中「待进一步完善确认区」聚合簇。</p>' : ''}</details>` : '';
+    if (!combinedPts.length) {
+      return `<h4>四维换管决策象限图 · 壁厚裕量 × 多维劣化压力</h4><p class="tv-note">横轴为当前服役期检修实测裕量（mm），纵轴由硬度超界幅度与确认/待核缺陷合成。</p><p class="tv-empty">当前筛选范围暂无测厚、硬度或缺陷实测记录。</p>`;
     }
-    const zonePts = state.qZone === 'all' ? allPts
+    const zonePts = state.qZone === 'all' ? combinedPts
       : state.qZone === 'risk' ? allPts.filter(p => p.zone !== 'safe')
+      : state.qZone === 'pending-confirm' ? pendingPts
       : allPts.filter(p => p.zone === state.qZone);
-    const W = 880, H = 400, padL = 64, padR = 30, padT = 34, padB = 46;
+    const hasPendingBand = pendingPts.length > 0 && (state.qZone === 'all' || state.qZone === 'pending-confirm');
+    const W = 880, H = 400, padL = 64, pendingW = hasPendingBand ? 132 : 0, padR = 30 + pendingW, padT = 34, padB = 46;
     const plotW = W - padL - padR, plotH = H - padT - padB;
     const zoomFocus = state.qZoom === 'focus';
-    const visiblePts = zoomFocus ? zonePts.filter(p => p.margin >= -0.55 && p.margin <= 1.05) : zonePts;
-    const hiddenOut = zonePts.length - visiblePts.length;
-    const minX = zoomFocus ? -0.5 : Math.min(-0.35, ...visiblePts.map(p => p.margin - 0.12));
-    const maxX = zoomFocus ? 1.0 : Math.max(0.85, ...visiblePts.map(p => p.margin + 0.18));
+    const formalZonePts = zonePts.filter(p => !p.pending);
+    const visibleFormal = zoomFocus ? formalZonePts.filter(p => p.margin >= -0.55 && p.margin <= 1.05) : formalZonePts;
+    const visiblePending = hasPendingBand ? zonePts.filter(p => p.pending) : [];
+    const visiblePts = visibleFormal.concat(visiblePending);
+    const hiddenOut = formalZonePts.length - visibleFormal.length;
+    const minX = zoomFocus ? -0.5 : Math.min(-0.35, ...visibleFormal.map(p => p.margin - 0.12));
+    const maxX = zoomFocus ? 1.0 : Math.max(0.85, ...visibleFormal.map(p => p.margin + 0.18));
     const sx = v => padL + ((v - minX) / Math.max(0.01, maxX - minX)) * plotW;
     const sy = v => padT + plotH - (Math.max(0, Math.min(100, v)) / 100) * plotH;
+    const pendingBandX = padL + plotW + 10;
+    const pendingCenterX = pendingBandX + (pendingW - 10) / 2;
     const x0 = sx(0), xNear = sx(0.20), ySplit = sy(25);
-    const toneOf = z => z === 'replace-now' ? 'var(--danger)' : z === 'inspect-priority' ? 'var(--warn)' : z === 'watch' ? 'var(--accent)' : 'var(--ok)';
+    const toneOf = z => z === 'replace-now' ? 'var(--danger)' : z === 'inspect-priority' ? 'var(--warn)' : z === 'watch' ? 'var(--accent)' : z === 'pending-confirm' ? '#7c6ee6' : 'var(--ok)';
     const xTicks = [minX, 0, 0.2, 0.5, maxX].filter((v, i, arr) => i === 0 || i === arr.length - 1 || (v > minX + 0.08 && v < maxX - 0.08));
 
-    const clusters = clusterQuadrantPoints(visiblePts, sx, sy);
+    const clusters = clusterQuadrantPoints(visiblePts, sx, sy, pendingCenterX);
     const dense = visiblePts.length > 30;
-    const selected = allPts.find(p => p.code === state.code);
+    const selected = combinedPts.find(p => p.code === state.code);
     const selectedCluster = clusters.find(c => c.id === state.qCluster && c.items.length > 1);
     const placedLabels = [];
     const canPlaceLabel = (cx, cy) => {
@@ -490,6 +551,7 @@
       <rect x="${Math.max(padL, x0).toFixed(1)}" y="${padT}" width="${Math.max(0, xNear - Math.max(padL, x0)).toFixed(1)}" height="${plotH}" fill="url(#tvZoneWarn)" />
       <rect x="${Math.max(padL, xNear).toFixed(1)}" y="${padT}" width="${Math.max(0, W - padR - Math.max(padL, xNear)).toFixed(1)}" height="${Math.max(0, ySplit - padT).toFixed(1)}" fill="url(#tvZoneWarn)" />
       <rect x="${Math.max(padL, xNear).toFixed(1)}" y="${ySplit.toFixed(1)}" width="${Math.max(0, W - padR - Math.max(padL, xNear)).toFixed(1)}" height="${Math.max(0, padT + plotH - ySplit).toFixed(1)}" fill="url(#tvZoneSafe)" />
+      ${hasPendingBand ? `<rect x="${pendingBandX.toFixed(1)}" y="${padT}" width="${(pendingW - 10).toFixed(1)}" height="${plotH}" rx="10" fill="#7c6ee6" fill-opacity="0.08" stroke="#7c6ee6" stroke-opacity="0.5" stroke-dasharray="5 4" /><text x="${pendingCenterX.toFixed(1)}" y="${padT + 20}" text-anchor="middle" fill="#7c6ee6" font-size="10.5" font-weight="700">待进一步完善确认区</text><text x="${pendingCenterX.toFixed(1)}" y="${padT + 34}" text-anchor="middle" fill="var(--text-dim)" font-size="9.5">缺限值/缺测厚 (${pendingPts.length}根)</text>` : ''}
       <path d="M ${padL} ${padT + 12} V ${padT} H ${padL + 14} M ${W - padR - 14} ${padT} H ${W - padR} V ${padT + 12} M ${padL} ${padT + plotH - 12} V ${padT + plotH} H ${padL + 14} M ${W - padR - 14} ${padT + plotH} H ${W - padR} V ${padT + plotH - 12}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-opacity="0.65" />
       ${[0, 25, 50, 75, 100].map(v => `<line x1="${padL}" y1="${sy(v).toFixed(1)}" x2="${W - padR}" y2="${sy(v).toFixed(1)}" stroke="var(--line)" stroke-opacity="${v === 25 ? '0.6' : '0.32'}" stroke-dasharray="${v === 25 ? '6 4' : ''}" /><text x="${padL - 10}" y="${(sy(v) + 4).toFixed(1)}" text-anchor="end" fill="var(--text-dim)" font-size="10.5" font-weight="600">${v}</text>`).join('')}
       ${xTicks.map(v => `<text x="${sx(v).toFixed(1)}" y="${padT + plotH + 17}" text-anchor="middle" fill="${v === 0 ? 'var(--danger)' : v === 0.2 ? 'var(--warn)' : 'var(--text-dim)'}" font-size="10" font-weight="${v === 0 || v === 0.2 ? '700' : '500'}">${v > 0 ? '+' : ''}${v.toFixed(2)}</text>`).join('')}
@@ -523,8 +585,8 @@
         const r = dense ? Math.max(5.5, p.radius - 1.5) : (p.radius + 2);
         const shortCode = p.code.split('-').slice(1, 4).join('-');
         const showLabel = (isCrit || isWarn || active) && canPlaceLabel(c.x, c.y - r - 14);
-        return `<g class="tv-q-dot${active ? ' is-active' : ''}${isCrit ? ' is-critical' : ''}" style="--tv-delay:${Math.min(400, idx * 35)}ms" data-tv="tube" data-key="${h(p.code)}" role="button" tabindex="0" aria-label="${h(`${p.code}，${p.zoneLabel}，裕量 ${p.margin.toFixed(2)}mm，压力 ${p.pressure}`)}">
-          <title>${h(`${p.code} | ${p.zoneLabel} | 裕量 ${p.margin >= 0 ? '+' : ''}${p.margin.toFixed(2)}mm | ${p.reasons.join('、')}`)}</title>
+        return `<g class="tv-q-dot${active ? ' is-active' : ''}${isCrit ? ' is-critical' : ''}" style="--tv-delay:${Math.min(400, idx * 35)}ms" data-tv="tube" data-key="${h(p.code)}" role="button" tabindex="0" aria-label="${h(`${p.code}，${p.zoneLabel}，${p.pending ? '裕量待完善' : `裕量 ${p.margin.toFixed(2)}mm`}，压力 ${p.pressure}`)}">
+          <title>${h(`${p.code} | ${p.zoneLabel} | ${p.pending ? '裕量待完善' : `裕量 ${p.margin >= 0 ? '+' : ''}${p.margin.toFixed(2)}mm`} | ${p.reasons.join('、')}`)}</title>
           ${isCrit || active ? `<circle class="tv-q-pulse" cx="${cx}" cy="${cy}" r="${r + 7}" fill="none" stroke="${toneOf(p.zone)}" stroke-width="1.6" />` : ''}
           <circle class="tv-q-core" cx="${cx}" cy="${cy}" r="${r}" fill="${toneOf(p.zone)}" fill-opacity="${active ? '0.96' : '0.84'}" stroke="${active ? 'var(--text-hi)' : 'var(--bg-1)'}" stroke-width="${active ? '2.8' : '2'}" filter="${isCrit ? 'url(#tvGlowDanger)' : 'url(#tvGlowSoft)'}" />
           <circle cx="${(c.x - r * 0.28).toFixed(1)}" cy="${(c.y - r * 0.28).toFixed(1)}" r="${Math.max(1.5, r * 0.24).toFixed(1)}" fill="#fff" fill-opacity="0.55" pointer-events="none" />
@@ -536,15 +598,16 @@
     const clusterCount = clusters.filter(c => c.items.length > 1).length;
     return `<h4>四维换管决策象限图 · 壁厚裕量 × 多维劣化压力</h4>
       <p class="tv-note">横轴为实测壁厚距理论下限裕量（mm），纵轴由硬度超界幅度与确认/待核缺陷合成。测点密集时自动聚合成带数字的簇气泡，点击上方分区卡可单独筛选，避免连成一片。</p>
-      <div class="tv-kpi-strip" role="group" aria-label="决策分区筛选">
+      <div class="tv-kpi-strip${pendingPts.length ? ' tv-kpi-5' : ''}" role="group" aria-label="决策分区筛选">
         <button type="button" class="tv-kpi-tile tv-tile-danger" data-tv="qzone" data-key="replace-now" aria-pressed="${state.qZone === 'replace-now'}"><span>下次停炉必换区</span><strong>${counts['replace-now']} <small>根</small></strong><em>壁厚 ≤ 0mm 触阈</em></button>
         <button type="button" class="tv-kpi-tile tv-tile-warn" data-tv="qzone" data-key="inspect-priority" aria-pressed="${state.qZone === 'inspect-priority'}"><span>重点复核 / 割管区</span><strong>${counts['inspect-priority']} <small>根</small></strong><em>逼近下限或硬度/缺陷异常</em></button>
         <button type="button" class="tv-kpi-tile tv-tile-accent" data-tv="qzone" data-key="watch" aria-pressed="${state.qZone === 'watch'}"><span>持续跟踪区</span><strong>${counts.watch} <small>根</small></strong><em>裕量偏紧或单维关注</em></button>
         <button type="button" class="tv-kpi-tile tv-tile-ok" data-tv="qzone" data-key="safe" aria-pressed="${state.qZone === 'safe'}"><span>安全运行区</span><strong>${counts.safe} <small>根</small></strong><em>裕量充裕且无叠加异常</em></button>
+        ${pendingPts.length ? `<button type="button" class="tv-kpi-tile tv-tile-pending" data-tv="qzone" data-key="pending-confirm" aria-pressed="${state.qZone === 'pending-confirm'}"><span>待进一步完善确认区</span><strong>${pendingPts.length} <small>根</small></strong><em>缺限值或仅硬度/缺陷记录</em></button>` : ''}
       </div>
       <div class="tv-quad-tools">
         <div class="tv-controls" role="group" aria-label="象限快捷过滤">
-          ${button('qzone', `全部 ${allPts.length}`, 'all', pressed(state.qZone === 'all'))}
+          ${button('qzone', `全部 ${combinedPts.length}`, 'all', pressed(state.qZone === 'all'))}
           ${button('qzone', `仅看风险/关注 ${allPts.length - counts.safe}`, 'risk', pressed(state.qZone === 'risk'))}
         </div>
         <div class="tv-controls" role="group" aria-label="横轴视野缩放">

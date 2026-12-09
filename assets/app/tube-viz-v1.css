@@ -88,6 +88,11 @@
   gap: .7rem;
   margin: .75rem 0 .9rem;
 }
+.tv-kpi-strip.tv-kpi-5 {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+.tv-kpi-tile.tv-tile-pending { border-top-color: #7c6ee6; }
+.tv-kpi-tile.tv-tile-pending strong { color: #7c6ee6; }
 .tv-kpi-tile {
   display: flex;
   flex-direction: column;
