@@ -11,7 +11,8 @@ function setup(events,replacements=[]) {
   const el=()=>({innerHTML:'',value:'',style:{},querySelector:selector=>({focus(){focused=selector;}}),querySelectorAll:()=>[],scrollIntoView(){},addEventListener(){}});
   const els=Object.fromEntries(['tubeMarginRanking','tubeFindingsMatrix','lcCustomCode','lcContent','ai-custom-target','ai-pipe-type','ai-llm-report'].map(k=>[k,el()]));
   const document={querySelector:()=>active?{}:null,querySelectorAll:()=>[],getElementById:id=>els[id]||(els[id]=el()),addEventListener(){}};
-  const ctx=vm.createContext({document,window:{addOperationalVizToReport:x=>{exported=JSON.parse(JSON.stringify(x));}},console,location:{protocol:'file:',hash:'',search:''},URLSearchParams,localStorage:{getItem:k=>k==='boiler_user_db'?JSON.stringify({events,replacements}):k==='blcms-demo-data'?'off':null},setTimeout(){},clearTimeout(){},setInterval(){},clearInterval(){}});
+  const store = { boiler_user_db: JSON.stringify({events,replacements}), 'blcms-demo-data': 'off' };
+  const ctx=vm.createContext({document,window:{addOperationalVizToReport:x=>{exported=JSON.parse(JSON.stringify(x));}},console,location:{protocol:'file:',hash:'',search:''},URLSearchParams,localStorage:{getItem:k=>k==='boiler_user_db'?JSON.stringify(ctx.userDB||{events,replacements}):store[k]??null,setItem:(k,v)=>{store[k]=String(v);}},setTimeout(){},clearTimeout(){},setInterval(){},clearInterval(){}});
   vm.runInContext(app.split('// ========== INIT ==========')[0],ctx);
   let extracts=0,parses=0;
   const extract=ctx.extractThicknessData, classify=ctx.classifyInspectionFindings;
@@ -29,7 +30,7 @@ test('local latest daily minima are ranked once per active code; thresholds and 
     measurement(B,'2025-03-02',6.4),measurement(C,'2025-03-03',7,{material:'unmatched'}),measurement(D,'2021-01-01',1)
   ],[{oldCode:A,newCode:A,date:'2024-01-01'},{oldCode:D,newCode:C,date:'2022-01-01'}]);
   assert.deepEqual(h.counts(),[0,0]);
-  h.enter(); assert.equal(h.counts()[1],0,'matrix is on demand');
+  h.enter(); h.click('mode','margin');
   const initial=h.counts(), r=h.report();
   assert.deepEqual(r.rows.map(row=>row[0]),[B,A]);
   assert.equal(r.rows[1][1],'2025-03-01'); assert.equal(r.rows[1][2],'7');
@@ -61,7 +62,7 @@ test('surface and unit filters govern ranking, pagination, unknown group and ful
   const E='1G-SMQ-SG-L001-U001-Q', F='2G-SMQ-SG-L001-U001-Q';
   const sameSurface=Array.from({length:12},(_,i)=>measurement(A.replace('003',String(i+10).padStart(3,'0')),'2025-01-01',6+i/10));
   const h=setup([...sameSurface,measurement(E,'2025-03-01',7,{spec:'Φ51×6'}),measurement(F,'2025-03-01',8,{spec:'Φ51×6'}),measurement(B,'2025-03-01',7),measurement(C,'2025-03-01',7,{material:'unmatched'})]);
-  h.enter();h.unit('1');h.surface('SLB');
+  h.enter();h.click('mode','margin');h.unit('1');h.surface('SLB');
   const html=()=>h.els.tubeMarginRanking.innerHTML;
   assert.equal(h.focus(),'[data-tv-surface]');
   assert.match(html(),/可排序 12 根/);assert.match(html(),/不可判定 1 根/);
@@ -72,15 +73,16 @@ test('surface and unit filters govern ranking, pagination, unknown group and ful
   h.click('page','1');assert.match(html(),/第 2 \/ 2 页/);assert.match(html(),/11\. 1G-SLB/);
   assert.equal(html().match(/--tv-zero:[^\"]+/)[0],axis);
   const code=h.report().rows[10][0];h.click('tube',code);assert.equal(h.focus(),'[data-tv-detail]');
+  const afterDetail=h.counts();
   h.surface('SMQ');assert.equal(h.focus(),'[data-tv-surface]');assert.doesNotMatch(html(),/data-tv-detail/);
-  assert.deepEqual(h.report().rows.map(r=>r[0]),[E]);assert.deepEqual(h.counts(),before,'surface filters reuse unit cache');
+  assert.deepEqual(h.report().rows.map(r=>r[0]),[E]);assert.deepEqual(h.counts(),afterDetail,'surface filters reuse unit cache');
   h.click('group','unknown');assert.deepEqual(h.report().rows,[]);assert.doesNotMatch(html(),/class="tv-track"/);
   h.surface('SLB');assert.deepEqual(h.report().rows.map(r=>r[0]),[C]);assert.doesNotMatch(html(),/class="tv-track"|class="tv-axis"/);
 });
 
 test('zero baseline marks measured equality, negative and near-positive margins without reclassifying',()=>{
   const h=setup([measurement(A,'2025-01-01',6.39),measurement(B,'2025-01-01',6.49),measurement(C,'2025-01-01',6.69),measurement(D,'2025-01-01',6.7)]);
-  h.enter();
+  h.enter();h.click('mode','margin');
   const html=h.els.tubeMarginRanking.innerHTML;
   assert.match(html,/≤ 0 mm：2 根/);assert.match(html,/不含 0）：1 根/);assert.match(html,/&gt; \+0\.20 mm：1 根/);
   assert.match(html,/class="tv-mark replace tv-mark-zero"/);
@@ -163,4 +165,46 @@ test('decision quadrant clusters dense overlapping tubes and supports zone/zoom 
   assert.ok(clKey);
   h.click('qcluster', clKey);
   assert.match(html(), /聚合簇明细.*共 20 根密集管段/);
+});
+
+test('cockpit defaults to quadrant, renders panel profile, outage delta dumbbell, candidate basket and pending governance',()=>{
+  const events = [
+    // 多屏高过数据（测试屏间横向剖面 + 扩检相邻 ±2 屏建议 + 跨检修周期哑铃图）
+    {code:'1G-GGRQ-GQ-L005-F003-Q',date:'2024-04',datePrecision:'月',spec:'Φ51×8',material:'SA-213T91',thickness:'6.10',hardness:'235',type:'测厚',batch:'2024年A修',sourceId:'p1'},
+    {code:'1G-GGRQ-GQ-L005-F003-Q',date:'2026-04',datePrecision:'月',spec:'Φ51×8',material:'SA-213T91',thickness:'5.48',hardness:'268',type:'测厚',batch:'2026年C修',sourceId:'p2'},
+    {code:'1G-GGRQ-GQ-L010-F002-Q',date:'2026-04',datePrecision:'月',spec:'Φ51×8',material:'SA-213T91',thickness:'6.45',type:'测厚',batch:'2026年C修',sourceId:'p3'},
+    // 缺正式限值的 T91 ×11（测试待完善确认区按规格聚合治理卡片）
+    {code:'1G-GGRQ-EXOUT-L005-B001-SQ-U',date:'2026-04',datePrecision:'月',spec:'Φ51×11',material:'SA-213T91',thickness:'9.80',type:'测厚',batch:'2026年C修',sourceId:'p4'}
+  ];
+  const h = setup(events);
+  h.enter();
+  const html = () => h.els.tubeMarginRanking.innerHTML;
+  // 1. 默认首屏就是四维换管决策象限 + 待完善确认区闭环治理看板
+  assert.match(html(), /四维换管决策象限图/);
+  assert.match(html(), /按规格\/缺失根因闭环治理/);
+  assert.match(html(), /Φ51×11 · SA-213T91/);
+  assert.match(html(), /补录此规格限值/);
+
+  // 2. 点击单管展开主从联动双栏诊断舱并测试停炉候选篮加入/推送报告
+  h.click('tube', '1G-GGRQ-GQ-L005-F003-Q');
+  assert.match(html(), /单管主从联动诊断舱/);
+  h.click('basket-toggle', '1G-GGRQ-GQ-L005-F003-Q');
+  assert.match(html(), /停炉候选篮 <strong>1<\/strong>/);
+  h.click('basket-open');
+  assert.match(html(), /下次停炉换管 \/ 割管重点候选篮（共 1 根）/);
+  h.click('basket-report');
+
+  // 3. 屏间横向风险剖面图 + 相邻 ±2 屏扩检识别
+  h.click('mode', 'panel-profile');
+  assert.match(html(), /屏间横向风险剖面图/);
+  assert.match(html(), /对称扩检相邻 ±2 屏/);
+  assert.equal(h.report().title, '屏间横向风险剖面');
+
+  // 4. 跨检修周期劣化对比哑铃图（2024-04 -> 2026-04 减薄 -0.62mm）
+  h.click('mode', 'outage-delta');
+  assert.match(html(), /跨检修周期劣化对比/);
+  assert.match(html(), /-0\.62 mm（6\.1→5\.48）/);
+  assert.equal(h.report().title, '跨检修周期壁厚减薄对比');
+  h.click('delta-kind', 'hardness');
+  assert.match(html(), /\+33 HB（235→268）/);
 });

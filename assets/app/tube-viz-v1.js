@@ -2,8 +2,13 @@
 (() => {
   'use strict';
   const PAGE = 10;
+  const BASKET_KEY = 'blcms_outage_basket_v1';
   const assertions = { confirmed: '确认', uncertain: '待核实', negated: '否定' };
-  const state = { mode: 'margin', unit: 'all', surface: '', group: 'known', page: 0, code: '', cell: '', detailPage: 0, qZone: 'all', qZoom: 'all', qCluster: '' };
+  const state = {
+    mode: 'quadrant', unit: 'all', surface: '', group: 'known', page: 0,
+    code: '', cell: '', detailPage: 0, qZone: 'all', qZoom: 'all', qCluster: '',
+    panelKey: '', deltaKind: 'thickness', basketOpen: false
+  };
   const unitName = () => state.unit === 'all' ? '全部机组' : `${state.unit}号炉`;
   const surfaceOf = code => getCodeSystem(code) || '未标明';
   const surfaceName = () => state.surface ? drawingSurfaceLabel(state.surface) : '全部受热面';
@@ -13,6 +18,81 @@
   const byId = id => document.getElementById(id);
   const h = value => escapeHTML(value);
   const inUnit = code => codeMatchesDashboardUnit(code, state.unit);
+  function safeToast(msg, tone) {
+    try { if (typeof showToast === 'function') showToast(msg, tone); } catch (_) {}
+  }
+
+  function loadBasket() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(BASKET_KEY) || '[]');
+      return Array.isArray(raw) ? raw.filter(x => x && typeof x.code === 'string') : [];
+    } catch (_) { return []; }
+  }
+  function saveBasket(items) {
+    try { localStorage.setItem(BASKET_KEY, JSON.stringify(items)); } catch (_) {}
+  }
+  function inBasket(code) {
+    const norm = normalizedTubeCode(code);
+    return loadBasket().some(x => x.code === norm);
+  }
+  function toggleBasket(code, reason = '') {
+    const norm = normalizedTubeCode(code);
+    if (!norm) return;
+    const list = loadBasket();
+    const idx = list.findIndex(x => x.code === norm);
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      saveBasket(list);
+      safeToast(`已从停炉候选篮移出 ${norm}`, 'info');
+      return;
+    }
+    const dp = decisionPoints().find(p => p.code === norm) || pendingConfirmPoints().find(p => p.code === norm);
+    const mRow = [...margins().known, ...margins().unknown].find(r => r.code === norm);
+    const autoReason = reason || (dp ? `${dp.zoneLabel}（${dp.reasons.join('、')}）` : mRow ? (Number.isFinite(mRow.warning?.margin) ? `裕量 ${mm(mRow.warning.margin)}mm` : mRow.info?.reason || '人工加入') : '人工加入停炉核查');
+    list.push({
+      code: norm,
+      sys: surfaceOf(norm),
+      margin: dp && Number.isFinite(dp.margin) ? dp.margin : (Number.isFinite(mRow?.warning?.margin) ? mRow.warning.margin : null),
+      val: mRow?.point?.val ?? null,
+      threshold: mRow?.info?.threshold ?? null,
+      reason: autoReason,
+      addedAt: new Date().toISOString().slice(0, 10)
+    });
+    saveBasket(list);
+    safeToast(`已加入停炉换管/割管候选篮（共 ${list.length} 根）`, 'ok');
+  }
+  function exportBasketCSV() {
+    const list = loadBasket();
+    if (!list.length) { safeToast('候选篮为空，请先在图中点选管段加入。', 'warn'); return; }
+    const cols = ['序号', '管段编码', '受热面', '最新实测壁厚(mm)', '理论下限(mm)', '安全裕量(mm)', '入选依据与建议动作', '加入日期'];
+    const esc = v => { const s = String(v ?? ''); return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    const lines = ['\uFEFF' + cols.join(',')].concat(list.map((it, i) => [
+      i + 1, it.code, drawingSurfaceLabel(it.sys),
+      it.val ?? '—', it.threshold !== null && it.threshold !== undefined ? mm(it.threshold) : '—',
+      it.margin !== null && it.margin !== undefined ? (it.margin >= 0 ? '+' : '') + mm(it.margin) : '待完善',
+      it.reason, it.addedAt
+    ].map(esc).join(',')));
+    if (typeof downloadBlob === 'function') {
+      downloadBlob(`下次停炉换管与割管派工单_${new Date().toISOString().slice(0, 10)}.csv`, lines.join('\n'), 'text/csv;charset=utf-8;');
+    }
+  }
+  function pushBasketToReport() {
+    const list = loadBasket();
+    if (!list.length || typeof window.addOperationalVizToReport !== 'function') return;
+    window.addOperationalVizToReport({
+      title: '下次停炉换管与割管重点候选清单',
+      scope: `人工审定候选篮 · 共 ${list.length} 根重点管段`,
+      unit: '根',
+      columns: ['管段编码', '受热面', '实测壁厚(mm)', '理论下限(mm)', '安全裕量(mm)', '入选依据'],
+      rows: list.map(it => [
+        it.code, drawingSurfaceLabel(it.sys),
+        it.val !== null && it.val !== undefined ? String(it.val) : '—',
+        it.threshold !== null && it.threshold !== undefined ? mm(it.threshold) : '—',
+        it.margin !== null && it.margin !== undefined ? `${it.margin >= 0 ? '+' : ''}${mm(it.margin)}` : '待完善',
+        it.reason
+      ])
+    });
+  }
 
   function activeServiceCodes() {
     const retired = new Map(), installed = new Map(), codes = new Set();
@@ -212,6 +292,196 @@
     return state.surface ? pts.filter(p => inSurface(p.sys)) : pts;
   }
 
+  /* 1. 屏间横向风险剖面模型（沿炉左 L -> 炉右 R 或墙位分组） */
+  function extractPanelGroup(code) {
+    const p = typeof parseTubeCode === 'function' ? parseTubeCode(code) : null;
+    if (!p) {
+      const m = String(code || '').match(/-([LRFB]\d{3})-/);
+      return m ? { key: `${surfaceOf(code)}:${m[1]}`, sys: surfaceOf(code), pos: m[1], order: Number(m[1].slice(1)) || 999, label: m[1] } : null;
+    }
+    const sys = p.sys;
+    if (sys === 'SLB') {
+      const wallMap = { F000: ['前墙', 1], L000: ['左墙', 2], R000: ['右墙', 3], B000: ['后墙', 4] };
+      if (p.corner) return { key: `${sys}:J${p.corner}`, sys, pos: `J${p.corner}`, order: 10 + p.corner, label: `#${p.corner}角燃烧器` };
+      const w = wallMap[p.pos] || [p.pos || '未标墙', 9];
+      return { key: `${sys}:${p.pos || 'W'}`, sys, pos: p.pos || 'W', order: w[1], label: w[0] };
+    }
+    const pos = p.pos || (p.space ? `${p.space}KJ` : 'P000');
+    const dir = pos[0];
+    const num = Number(p.posNum) || 0;
+    const order = (dir === 'L' ? 0 : dir === 'R' ? 1000 : dir === 'F' ? 2000 : 3000) + num;
+    const unitWord = ['GGRQ', 'GZRQ', 'PSGRQ', 'DPGRQ'].includes(sys) ? '屏' : '排';
+    const label = num > 0 ? `${dir === 'R' ? '右' : ''}${num}${unitWord}` : pos;
+    return { key: `${sys}:${pos}`, sys, pos, num, order, label };
+  }
+
+  function panelProfileData() {
+    return cachedTubeData('tube-viz:panel-profile:' + state.unit, () => {
+      const all = decisionPoints();
+      const pend = pendingConfirmPoints();
+      const map = new Map();
+      const ensure = (g) => {
+        if (!map.has(g.key)) {
+          map.set(g.key, { ...g, items: [], pendingItems: [], margins: [], maxPressure: 0, replaceCount: 0, warnCount: 0, hbAlert: 0, dfAlert: 0 });
+        }
+        return map.get(g.key);
+      };
+      for (const pt of all) {
+        const g = extractPanelGroup(pt.code);
+        if (!g) continue;
+        const bucket = ensure(g);
+        bucket.items.push(pt);
+        bucket.margins.push(pt.margin);
+        if (pt.pressure > bucket.maxPressure) bucket.maxPressure = pt.pressure;
+        if (pt.zone === 'replace-now') bucket.replaceCount++;
+        else if (pt.zone === 'inspect-priority') bucket.warnCount++;
+        if (pt.hb && pt.hb.deviation > 0) bucket.hbAlert++;
+        if (pt.df && (pt.df.confirmed > 0 || pt.df.uncertain > 0)) bucket.dfAlert++;
+      }
+      for (const pt of pend) {
+        const g = extractPanelGroup(pt.code);
+        if (!g) continue;
+        const bucket = ensure(g);
+        bucket.pendingItems.push(pt);
+        if (pt.pressure > bucket.maxPressure) bucket.maxPressure = pt.pressure;
+        if (pt.hb && pt.hb.deviation > 0) bucket.hbAlert++;
+        if (pt.df && (pt.df.confirmed > 0 || pt.df.uncertain > 0)) bucket.dfAlert++;
+      }
+      const list = [];
+      for (const b of map.values()) {
+        b.margins.sort((x, y) => x - y);
+        const n = b.margins.length;
+        const q = frac => n ? b.margins[Math.min(n - 1, Math.max(0, Math.floor((n - 1) * frac)))] : null;
+        b.minMargin = n ? b.margins[0] : null;
+        b.maxMargin = n ? b.margins[n - 1] : null;
+        b.p25 = q(0.25);
+        b.median = q(0.5);
+        b.p75 = q(0.75);
+        b.totalCount = n + b.pendingItems.length;
+        b.worstCode = b.items[0]?.code || b.pendingItems[0]?.code || '';
+        b.tone = b.replaceCount > 0 ? 'replace-now'
+          : (b.warnCount > 0 || (b.minMargin !== null && b.minMargin <= 0.20 + 1e-9) || b.maxPressure >= 25) ? 'inspect-priority'
+          : n === 0 ? 'pending-confirm'
+          : b.minMargin <= 0.6 ? 'watch' : 'safe';
+        list.push(b);
+      }
+      list.sort((a, b) => a.sys.localeCompare(b.sys) || a.order - b.order);
+      return list;
+    });
+  }
+
+  function filteredPanelProfile() {
+    const all = panelProfileData();
+    if (state.surface) return all.filter(b => b.sys === state.surface);
+    // 未选受热面时默认聚焦数据最多或风险最高的主受热面，并提供提示
+    if (!all.length) return [];
+    const bySys = new Map();
+    for (const b of all) {
+      const s = bySys.get(b.sys) || { sys: b.sys, risk: 0, count: 0 };
+      s.count += b.totalCount;
+      s.risk += b.replaceCount * 10 + b.warnCount * 3;
+      bySys.set(b.sys, s);
+    }
+    const topSys = [...bySys.values()].sort((a, b) => b.risk - a.risk || b.count - a.count)[0].sys;
+    return all.filter(b => b.sys === topSys);
+  }
+
+  /* 2. 跨检修周期劣化对比模型（支持 ≥2 期壁厚 Δmm 与硬度 ΔHB，含月精度批次，不虚构日斜率） */
+  function outageDeltaModel() {
+    return cachedTubeData('tube-viz:outage-delta:' + state.unit, () => {
+      const thicknessRows = [], hardnessRows = [];
+      for (const code of activeServiceCodes()) {
+        const evs = currentTubeEvents(code).filter(e => sameTubeMeasurement(e.code, code) && isTubeInspectionEvidence(e));
+        if (evs.length < 2) continue;
+        // 按检修批次/年月聚合壁厚（同批/同期取最薄保守值）
+        const tByPeriod = new Map();
+        const hByPeriod = new Map();
+        for (const e of evs) {
+          const win = inspectionDateWindow(e.date, e.datePrecision);
+          const periodKey = win ? (win.precision === 'month' ? win.label : win.label.slice(0, 10)) : String(e.date || '').trim();
+          if (!periodKey) continue;
+          const batchKey = e.batch ? `${periodKey.slice(0, 7)}|${e.batch}` : periodKey;
+          const tVal = positiveThickness(e.thickness) ?? positiveThickness(String(e.desc || '').match(/(?:壁厚|减薄至|厚度)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*mm/i)?.[1]);
+          if (tVal !== null) {
+            const cur = tByPeriod.get(batchKey);
+            if (!cur || tVal < cur.val) tByPeriod.set(batchKey, { dateStr: win?.label || periodKey, sortKey: win ? win.start : Date.parse(periodKey) || 0, batch: e.batch || '', val: tVal });
+          }
+          const hVal = parseFloat(e.hardness);
+          if (Number.isFinite(hVal) && hVal > 0) {
+            const cur = hByPeriod.get(batchKey);
+            if (!cur || hVal > cur.val) hByPeriod.set(batchKey, { dateStr: win?.label || periodKey, sortKey: win ? win.start : Date.parse(periodKey) || 0, batch: e.batch || '', val: hVal, material: e.material || '' });
+          }
+        }
+        const tPeriods = [...tByPeriod.values()].sort((a, b) => a.sortKey - b.sortKey || a.dateStr.localeCompare(b.dateStr));
+        if (tPeriods.length >= 2) {
+          const prev = tPeriods[tPeriods.length - 2], curr = tPeriods[tPeriods.length - 1];
+          const first = tPeriods[0];
+          const delta = curr.val - prev.val; // 负数代表减薄
+          const totalDelta = curr.val - first.val;
+          const info = resolveMaterialTheoryThickness(code, selectedTubePipeType(code));
+          const margin = Number.isFinite(info?.threshold) ? curr.val - info.threshold : null;
+          thicknessRows.push({
+            code, sys: surfaceOf(code), periods: tPeriods, prev, curr, first,
+            delta, totalDelta, threshold: info?.threshold ?? null, margin,
+            info
+          });
+        }
+        const hPeriods = [...hByPeriod.values()].sort((a, b) => a.sortKey - b.sortKey || a.dateStr.localeCompare(b.dateStr));
+        if (hPeriods.length >= 2) {
+          const prev = hPeriods[hPeriods.length - 2], curr = hPeriods[hPeriods.length - 1];
+          const delta = curr.val - prev.val;
+          const mat = curr.material || getTubeMaterialText(code) || '';
+          const ref = typeof getTubeHardnessLimit === 'function' ? getTubeHardnessLimit(code, mat) : getHardnessMaterialRef(mat);
+          hardnessRows.push({
+            code, sys: surfaceOf(code), periods: hPeriods, prev, curr, delta, material: mat, ref
+          });
+        }
+      }
+      // 壁厚按最近跨期减薄最严重（delta 最小/最负）优先排序
+      thicknessRows.sort((a, b) => a.delta - b.delta || (a.margin ?? 99) - (b.margin ?? 99) || a.code.localeCompare(b.code));
+      // 硬度按跨期变化绝对值最大优先排序
+      hardnessRows.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta) || a.code.localeCompare(b.code));
+      return { thicknessRows, hardnessRows };
+    });
+  }
+
+  function filteredOutageDelta() {
+    const m = outageDeltaModel();
+    return state.surface
+      ? { thicknessRows: m.thicknessRows.filter(r => inSurface(r.sys)), hardnessRows: m.hardnessRows.filter(r => inSurface(r.sys)) }
+      : m;
+  }
+
+  /* 4. 待进一步完善确认区 · 按规格材质与缺失根因聚合闭环治理 */
+  function pendingGovernanceGroups(pendingPts) {
+    const groups = new Map();
+    const lib = typeof getMaterialLibrary === 'function' ? getMaterialLibrary() : [];
+    for (const pt of pendingPts) {
+      const info = pt.mRow?.info;
+      const sys = pt.sys;
+      const spec = (info?.spec || pt.mRow?.point?.event?.spec || '未标规格').trim();
+      const mat = (info?.material || pt.hb?.material || pt.mRow?.point?.event?.material || '未标材质').trim();
+      const reason = pt.mRow ? (info?.reason || '材料库缺少正式限值') : '仅硬度/无损检测（暂缺测厚）';
+      const key = `${sys}|${spec}|${mat}|${reason}`;
+      if (!groups.has(key)) {
+        // 在材料库里找可编辑的匹配行
+        let matKeyEnc = '';
+        if (pt.mRow && info?.row && typeof materialKey === 'function') {
+          matKeyEnc = encodeURIComponent(materialKey(info.row));
+        } else if (pt.mRow && typeof materialKey === 'function') {
+          const hit = lib.find(it => it.sys === sys && String(it.spec || '').includes(spec) && (!mat || String(it.material || '').toUpperCase().includes(mat.toUpperCase())));
+          if (hit) matKeyEnc = encodeURIComponent(materialKey(hit));
+        }
+        groups.set(key, { key, sys, spec, mat, reason, count: 0, maxPressure: 0, sampleCodes: [], matKeyEnc, hasThickness: Boolean(pt.mRow) });
+      }
+      const g = groups.get(key);
+      g.count++;
+      if (pt.pressure > g.maxPressure) g.maxPressure = pt.pressure;
+      if (g.sampleCodes.length < 3) g.sampleCodes.push(pt.code);
+    }
+    return [...groups.values()].sort((a, b) => b.count - a.count || b.maxPressure - a.maxPressure);
+  }
+
   function filteredDecisionPoints() {
     const pts = decisionPoints();
     return state.surface ? pts.filter(p => inSurface(p.sys)) : pts;
@@ -273,21 +543,110 @@
     return `<nav class="tv-controls" aria-label="明细分页">${button(action,'上一页',page-1,page === 0 ? 'disabled' : '')}<span>第 ${page+1} / ${pages} 页 · 共 ${count} 项</span>${button(action,'下一页',page+1,page+1 === pages ? 'disabled' : '')}</nav>`;
   }
   const pressed = yes => `aria-pressed="${yes}"`;
+  function basketButton(code) {
+    const picked = inBasket(code);
+    return button('basket-toggle', picked ? '✓ 已入停炉候选篮' : '+ 加入换管/割管候选', code, `class="tv-button tv-btn-basket${picked ? ' is-picked' : ''}"`);
+  }
+
+  function basketDrawerHTML() {
+    const list = loadBasket();
+    if (!state.basketOpen) return '';
+    return `<section class="tv-basket-drawer" aria-label="停炉换管与割管候选篮">
+      <div class="tv-basket-head">
+        <div>
+          <strong>下次停炉换管 / 割管重点候选篮（共 ${list.length} 根）</strong>
+          <span class="tv-note" style="margin:0;">跨视图勾选保存于本地浏览器，可一键导出施工派工单 CSV 或推入总览专业报告。</span>
+        </div>
+        <div class="tv-controls" style="margin:0;">
+          ${list.length ? button('basket-csv', '导出派工单 CSV') + button('basket-report', '推入专业报告') + button('basket-clear', '清空候选篮') : ''}
+          ${button('basket-open', '收起')}
+        </div>
+      </div>
+      ${list.length ? `<div class="tv-scroll"><table class="tv-matrix tv-basket-table">
+        <thead><tr><th>序号</th><th>管段编码</th><th>受热面</th><th>最新实测</th><th>理论下限</th><th>安全裕量</th><th>入选依据</th><th>操作</th></tr></thead>
+        <tbody>${list.map((it, i) => `<tr>
+          <td>${i + 1}</td>
+          <td>${button('tube', it.code, it.code)}</td>
+          <td>${h(drawingSurfaceLabel(it.sys))}</td>
+          <td>${it.val !== null && it.val !== undefined ? `${it.val} mm` : '—'}</td>
+          <td>${it.threshold !== null && it.threshold !== undefined ? `${mm(it.threshold)} mm` : '—'}</td>
+          <td><strong>${it.margin !== null && it.margin !== undefined ? `${it.margin >= 0 ? '+' : ''}${mm(it.margin)} mm` : '待完善'}</strong></td>
+          <td style="text-align:left;">${h(it.reason)}</td>
+          <td>${button('profile', '档案', it.code)} ${button('basket-toggle', '移出', it.code)}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>` : '<p class="tv-empty">候选篮为空。在下方任意图表中点击管段，再点「+ 加入换管/割管候选」即可归集下次停炉重点管段。</p>'}
+    </section>`;
+  }
+
   function header() {
-    const observed = state.mode === 'margin' || state.mode === 'quadrant'
+    const observed = state.mode === 'margin' || state.mode === 'quadrant' || state.mode === 'panel-profile' || state.mode === 'outage-delta'
       ? [...margins().known, ...margins().unknown].map(r => surfaceOf(r.code))
       : state.mode === 'hardness'
         ? [...hardnessList().known, ...hardnessList().unknown].map(r => surfaceOf(r.code))
         : findings().surfaces;
     const surfaces = [...new Set([...CODE_SYSTEMS.map(r => r.sys), ...observed, state.surface].filter(Boolean))];
-    return `<div class="tv-header"><div><div class="tv-kicker">管段综合分析 · 本地记录</div><h3>换管决策沙盘：壁厚裕量、硬度劣化与缺陷证据</h3></div><div class="tv-controls"><label>机组 <select data-tv-unit aria-label="管段图表机组">${['all','1','2'].map(u=>`<option value="${u}" ${u === state.unit ? 'selected' : ''}>${u === 'all' ? '全部机组' : u+'号炉'}</option>`).join('')}</select></label><label>受热面 <select data-tv-surface aria-label="管段图表受热面"><option value="">全部受热面</option>${surfaces.map(sys=>`<option value="${h(sys)}" ${sys === state.surface ? 'selected' : ''}>${h(drawingSurfaceLabel(sys))}</option>`).join('')}</select></label>${button('report','加入报告')}</div></div>
-      <div class="tv-controls" role="group" aria-label="图表切换">${button('mode','换管决策象限','quadrant',pressed(state.mode === 'quadrant'))}${button('mode','壁厚裕量排序','margin',pressed(state.mode === 'margin'))}${button('mode','硬度劣化排行','hardness',pressed(state.mode === 'hardness'))}${button('mode','缺陷证据气泡矩阵','findings',pressed(state.mode === 'findings'))}</div>`;
+    const basketCount = loadBasket().length;
+    return `<div class="tv-header"><div><div class="tv-kicker">管段综合分析 · 本地记录驾驶舱</div><h3>换管决策沙盘：象限、屏间剖面、跨期劣化与缺陷证据</h3></div><div class="tv-controls"><label>机组 <select data-tv-unit aria-label="管段图表机组">${['all','1','2'].map(u=>`<option value="${u}" ${u === state.unit ? 'selected' : ''}>${u === 'all' ? '全部机组' : u+'号炉'}</option>`).join('')}</select></label><label>受热面 <select data-tv-surface aria-label="管段图表受热面"><option value="">全部受热面</option>${surfaces.map(sys=>`<option value="${h(sys)}" ${sys === state.surface ? 'selected' : ''}>${h(drawingSurfaceLabel(sys))}</option>`).join('')}</select></label><button type="button" class="tv-button tv-basket-trigger${basketCount ? ' has-items' : ''}" data-tv="basket-open" ${pressed(state.basketOpen)}>停炉候选篮 <strong>${basketCount}</strong></button>${button('report','加入报告')}</div></div>
+      ${basketDrawerHTML()}
+      <div class="tv-controls tv-mode-tabs" role="group" aria-label="图表切换">${button('mode','换管决策象限','quadrant',pressed(state.mode === 'quadrant'))}${button('mode','屏间风险剖面','panel-profile',pressed(state.mode === 'panel-profile'))}${button('mode','跨期劣化对比','outage-delta',pressed(state.mode === 'outage-delta'))}${button('mode','壁厚裕量排序','margin',pressed(state.mode === 'margin'))}${button('mode','硬度劣化排行','hardness',pressed(state.mode === 'hardness'))}${button('mode','缺陷证据气泡矩阵','findings',pressed(state.mode === 'findings'))}</div>`;
+  }
+
+  /* 3. 一体化主从联动双栏诊断舱（左：内嵌单管四轨同步时间轴；右：实测依据 + 本地寿命预测摘要） */
+  function linkedCockpitHTML(code, summaryLinesHTML, extraControlsHTML = '') {
+    const quadHTML = typeof window !== 'undefined' && window.BTQuadTimeline && typeof window.BTQuadTimeline.renderHTML === 'function'
+      ? window.BTQuadTimeline.renderHTML(code)
+      : '';
+    let forecastCard = '';
+    if (typeof predictThicknessTrendFromHistory === 'function' && typeof extractThicknessData === 'function') {
+      const pts = extractThicknessData(code, { includeSystem: false });
+      const pred = predictThicknessTrendFromHistory(code, pts, selectedTubePipeType(code));
+      const rulText = pred?.rul === 0 ? '0 h（已触阈）' : (pred?.rulText && pred.rulText !== '不可可靠预测' ? `${pred.rulText} h` : (pts.length < 2 ? '需 ≥2 期日精度测厚拟合' : (pred?.rulText || '暂不外推')));
+      const rateText = Number.isFinite(pred?.rateValue) && pred.rateValue > 0 ? `${pred.rateValue.toFixed(3)} mm/年` : (pred?.rate && !/0\.000/.test(pred.rate) ? pred.rate : (pts.length < 2 ? '单期/月精度仅静态判读' : '稳定 / 无显著减薄'));
+      const twoYearText = (pred?.twoYear && typeof formatTwoYearText === 'function') ? formatTwoYearText(pred.twoYear).replace(/^两年后壁厚\s*/, '') : '待多期日精度复测';
+      const curPipe = selectedTubePipeType(code) || '';
+      forecastCard = `<div class="tv-cockpit-forecast">
+        <div class="tv-cf-head">
+          <span>本地减薄与寿命快览</span>
+          <span class="tv-cf-pipe">管型口径：<strong>${h(pipe(pred?.thresholdInfo || {}))}</strong>
+            ${button('set-pipe', '按直管', `${code}|straight`, pressed(curPipe === 'straight'))}
+            ${button('set-pipe', '按弯管外侧', `${code}|bend`, pressed(curPipe === 'bend'))}
+          </span>
+        </div>
+        <div class="tv-cf-grid">
+          <div><small>日精度拟合点数</small><strong>${pts.length} 期</strong></div>
+          <div><small>保守减薄速率</small><strong>${h(rateText)}</strong></div>
+          <div><small>两年后壁厚预测</small><strong>${h(twoYearText)}</strong></div>
+          <div><small>触阈参考工时</small><strong>${h(rulText)}</strong></div>
+        </div>
+      </div>`;
+    }
+    return `<section class="tv-detail tv-cockpit" tabindex="-1" data-tv-detail>
+      <div class="tv-cockpit-bar">
+        <div><span class="tv-kicker">单管主从联动诊断舱</span><h4>${h(code)} · ${h(drawingSurfaceLabel(surfaceOf(code)))}</h4></div>
+        <div class="tv-controls" style="margin:0;">
+          ${basketButton(code)}
+          ${button('profile','跳转下方完整档案',code)}
+          ${button('trend','展开双预测扇形图 & AI 分析',code)}
+          ${button('clear','收起诊断舱')}
+        </div>
+      </div>
+      <div class="tv-cockpit-grid${quadHTML ? '' : ' is-single'}">
+        <div class="tv-cockpit-evidence">
+          ${summaryLinesHTML}
+          ${forecastCard}
+          ${extraControlsHTML}
+        </div>
+        ${quadHTML ? `<div class="tv-cockpit-quad">${quadHTML}</div>` : ''}
+      </div>
+    </section>`;
   }
   function marginDetail(row) {
     const { code, point, info, warning } = row;
-    return `<section class="tv-detail" tabindex="-1" data-tv-detail><h4>${h(code)} · 实测依据</h4><p>${h(point.dateStr)} · ${h(point.val)} mm · ${h(point.source)}</p><p>${h(pipe(info))} · 理论下限 ${mm(info.threshold)} mm · 裕量 ${mm(warning.margin)} mm · ${h(warning.label)}</p><p>阈值来源：${h(info.source)}${info.reason && info.source !== info.reason ? '；'+h(info.reason) : ''}</p>
-      <details><summary>核对当日 ${point.observations.length} 条实测记录</summary><ul>${point.observations.map(o=>`<li>${h(o.dateStr)} · ${h(o.val)} mm · ${h(o.sourceId || (o.ts != null ? '本地记录 '+o.ts : o.source))}</li>`).join('')}</ul></details>
-      <div class="tv-controls">${button('profile','打开寿命档案',code)}${button('trend','查看本地预测曲线',code)}${button('clear','清除选择')}</div></section>`;
+    const summary = `<p>${h(point.dateStr)} · <strong>${h(point.val)} mm</strong> · ${h(point.source)}</p>
+      <p>${h(pipe(info))} · 理论下限 <strong>${mm(info.threshold)} mm</strong> · 裕量 <strong>${mm(warning.margin)} mm</strong> · ${h(warning.label)}</p>
+      <p>阈值来源：${h(info.source)}${info.reason && info.source !== info.reason ? '；'+h(info.reason) : ''}</p>
+      <details><summary>核对当日 ${point.observations.length} 条实测记录</summary><ul>${point.observations.map(o=>`<li>${h(o.dateStr)} · ${h(o.val)} mm · ${h(o.sourceId || (o.ts != null ? '本地记录 '+o.ts : o.source))}</li>`).join('')}</ul></details>`;
+    return linkedCockpitHTML(code, summary);
   }
   function marginChart() {
     const model = filteredMargins(), known = state.group === 'known', list = model[state.group];
@@ -336,9 +695,11 @@
   function hardnessDetail(row) {
     const { code, val, date, datePrecision, material, ref, label, delta, records } = row;
     const deltaText = delta === null ? '单期实测（需多期检修复测形成趋势）' : `较首测变化 ${delta >= 0 ? '+' : ''}${Math.round(delta)} HB（共 ${records.length} 条记录）`;
-    return `<section class="tv-detail" tabindex="-1" data-tv-detail><h4>${h(code)} · 硬度实测依据</h4><p>${h(date || '日期未记')}${datePrecision ? '（'+h(datePrecision)+'精度）' : ''} · ${h(val)} HB · ${h(label)}</p><p>材质：${h(material || '未填')} · 参考区间：${ref ? `${ref.low}~${ref.high} HB（${h(ref.label)}，典型趋势：${h(ref.direction)}）` : '未匹配到材质硬度参考区间'}</p><p>${h(deltaText)}</p>
-      <details><summary>核对当前服役期 ${records.length} 条硬度记录</summary><ul>${records.map(o=>`<li>${h(o.date || '日期未记')}${o.datePrecision ? '（'+h(o.datePrecision)+'精度）' : ''} · ${h(o.val)} HB · ${h(o.sourceId || (o.ts != null ? '本地记录 '+o.ts : o.type))}${o.batch ? ' · '+h(o.batch) : ''}</li>`).join('')}</ul></details>
-      <div class="tv-controls">${button('profile','打开寿命档案',code)}${button('trend','查看本地预测曲线',code)}${button('clear','清除选择')}</div></section>`;
+    const summary = `<p>${h(date || '日期未记')}${datePrecision ? '（'+h(datePrecision)+'精度）' : ''} · <strong>${h(val)} HB</strong> · ${h(label)}</p>
+      <p>材质：${h(material || '未填')} · 参考区间：${ref ? `${ref.low}~${ref.high} HB（${h(ref.label)}${ref.direction ? '，典型趋势：'+h(ref.direction) : ''}）` : '未匹配到材质硬度参考区间'}</p>
+      <p>${h(deltaText)}</p>
+      <details><summary>核对当前服役期 ${records.length} 条硬度记录</summary><ul>${records.map(o=>`<li>${h(o.date || '日期未记')}${o.datePrecision ? '（'+h(o.datePrecision)+'精度）' : ''} · ${h(o.val)} HB · ${h(o.sourceId || (o.ts != null ? '本地记录 '+o.ts : o.type))}${o.batch ? ' · '+h(o.batch) : ''}</li>`).join('')}</ul></details>`;
+    return linkedCockpitHTML(code, summary);
   }
   function hardnessChart() {
     const model = filteredHardness(), known = state.group === 'known', list = model[state.group];
@@ -363,12 +724,14 @@
   function quadrantDetail(pt) {
     const { code, mRow, hb, df, zoneLabel, reasons, pressure, pending } = pt;
     const thickLine = pending
-      ? (mRow ? `壁厚实测 ${h(mRow.point.val)} mm（${h(mRow.point.dateStr)}）· <strong>待完善</strong>（${h(mRow.info.reason || '缺少材料库正式限值')}）` : '壁厚实测：<strong>暂无当前服役期测厚记录</strong>')
-      : `壁厚实测 ${h(mRow.point.val)} mm（${h(mRow.point.dateStr)}）· ${h(pipe(mRow.info))}下限 ${mm(mRow.info.threshold)} mm · 裕量 <strong>${pt.margin >= 0 ? '+' : ''}${mm(pt.margin)} mm</strong>`;
-    return `<section class="tv-detail" tabindex="-1" data-tv-detail><h4>${h(code)} · ${h(zoneLabel)}</h4>
+      ? (mRow ? `壁厚实测 <strong>${h(mRow.point.val)} mm</strong>（${h(mRow.point.dateStr)}）· <strong>待完善</strong>（${h(mRow.info.reason || '缺少材料库正式限值')}）` : '壁厚实测：<strong>暂无当前服役期测厚记录</strong>')
+      : `壁厚实测 <strong>${h(mRow.point.val)} mm</strong>（${h(mRow.point.dateStr)}）· ${h(pipe(mRow.info))}下限 ${mm(mRow.info.threshold)} mm · 裕量 <strong>${pt.margin >= 0 ? '+' : ''}${mm(pt.margin)} mm</strong>`;
+    const matKeyEnc = pending && mRow?.info?.row && typeof materialKey === 'function' ? encodeURIComponent(materialKey(mRow.info.row)) : '';
+    const extra = matKeyEnc ? `<div class="tv-controls" style="margin-top:.5rem;">${button('edit-mat', '去材料库补录此规格正式限值', matKeyEnc)}</div>` : '';
+    const summary = `<p><span class="tv-zone-pill tv-zp-${h(pt.zone)}">${h(zoneLabel)}</span> · 多维劣化压力指数：<strong>${pressure}</strong></p>
       <p>${thickLine}</p>
-      <p>多维劣化压力指数：<strong>${pressure}</strong>（${h(reasons.join(' · '))}）${hb ? ` · 硬度 ${hb.val} HB（${h(hb.label)}）` : ''}${df.confirmed || df.uncertain ? ` · 确认缺陷 ${df.confirmed} / 待核 ${df.uncertain}` : ''}</p>
-      <div class="tv-controls">${button('profile','打开四轨寿命档案',code)}${button('trend','查看本地预测曲线',code)}${button('clear','清除选择')}</div></section>`;
+      <p>诊断依据：${h(reasons.join(' · '))}${hb ? ` · 硬度 ${hb.val} HB（${h(hb.label)}）` : ''}${df.confirmed || df.uncertain ? ` · 确认缺陷 ${df.confirmed} / 待核 ${df.uncertain}` : ''}</p>`;
+    return linkedCockpitHTML(code, summary, extra);
   }
   function quadrantClusterDetail(cluster) {
     const items = cluster.items;
@@ -376,10 +739,10 @@
     const pageItems = items.slice(state.detailPage * PAGE, (state.detailPage + 1) * PAGE);
     return `<section class="tv-detail" tabindex="-1" data-tv-detail>
       <h4>聚合簇明细 · ${h(cluster.zoneLabel)}（共 ${items.length} 根密集管段）</h4>
-      <p class="tv-note">以下管段在当前坐标尺度下位置邻近，已自动聚合避免重叠；点击任意管段可打开单管四轨档案或本地预测。</p>
+      <p class="tv-note">以下管段在当前坐标尺度下位置邻近，已自动聚合避免重叠；点击任意管段可展开双栏联动诊断舱或加入停炉候选篮。</p>
       <ol start="${state.detailPage * PAGE + 1}">${pageItems.map(p => `<li>
         <strong>${h(p.code)}</strong> · ${p.pending ? '裕量 <strong>待完善</strong>' : `裕量 <strong>${p.margin >= 0 ? '+' : ''}${mm(p.margin)} mm</strong>`} · 压力 ${p.pressure} · ${h(p.reasons.join(' · '))}
-        <div class="tv-controls" style="margin:.3rem 0 0;">${button('profile','四轨档案',p.code)}${button('trend','本地预测',p.code)}</div>
+        <div class="tv-controls" style="margin:.3rem 0 0;">${button('tube','联动诊断舱',p.code)}${basketButton(p.code)}${button('profile','完整档案',p.code)}</div>
       </li>`).join('')}</ol>
       ${pager('detail-page', state.detailPage, items.length)}
       <div class="tv-controls">${button('clear','收起簇明细')}</div>
@@ -480,7 +843,21 @@
     const combinedPts = allPts.concat(pendingPts);
     const counts = allPts.reduce((acc, p) => (acc[p.zone]++, acc), { 'replace-now': 0, 'inspect-priority': 0, watch: 0, safe: 0, 'pending-confirm': pendingPts.length });
     const pending = filteredMargins().unknown;
-    const pendingHtml = pending.length ? `<details class="tv-detail"><summary>待完善确认明细（含缺限值测厚 ${pending.length} 根）</summary><div class="tv-scroll"><table class="tv-matrix"><thead><tr><th>管段</th><th>实测 / 日期</th><th>待核原因</th></tr></thead><tbody>${pending.slice(0, 25).map(({code,point,info}) => `<tr><td>${button('profile',code,code)}</td><td>${mm(point.val)} mm · ${h(point.dateStr)}${point.datePrecision === '月' ? '（月精度）' : ''}</td><td>${h(info.reason)}</td></tr>`).join('')}</tbody></table></div>${pending.length > 25 ? '<p>仅预览前 25 根；完整清单见「壁厚裕量排序 → 不可判定」或点击图中「待进一步完善确认区」聚合簇。</p>' : ''}</details>` : '';
+    const govGroups = pendingGovernanceGroups(pendingPts);
+    const canEditMat = typeof getAssistantRole !== 'function' || getAssistantRole() !== 'viewer';
+    const govHtml = govGroups.length ? `<div class="tv-gov-strip" aria-label="待完善数据治理看板">
+      <div class="tv-gov-head"><strong>待完善确认 · 按规格/缺失根因闭环治理（共 ${govGroups.length} 类 · ${pendingPts.length} 根）</strong><span>补录 1 条规格限值，同规格管段自动回归正式四维象限</span></div>
+      <div class="tv-gov-cards">${govGroups.map(g => `<div class="tv-gov-card">
+        <div class="tv-gov-top"><span class="tv-gov-badge">${h(drawingSurfaceLabel(g.sys))}</span><strong>${g.count} 根</strong></div>
+        <div class="tv-gov-spec">${h(g.spec)} · ${h(g.mat)}</div>
+        <div class="tv-gov-reason">${h(g.reason)}</div>
+        <div class="tv-gov-actions">
+          ${g.matKeyEnc && canEditMat ? button('edit-mat', '补录此规格限值', g.matKeyEnc, 'class="tv-button tv-btn-primary"') : g.hasThickness ? button('jump-mat', '前往材料库核对', g.sys) : ''}
+          ${g.sampleCodes[0] ? button('tube', `查看样例 ${g.sampleCodes[0].split('-').slice(-2).join('-')}`, g.sampleCodes[0]) : ''}
+        </div>
+      </div>`).join('')}</div>
+    </div>` : '';
+    const pendingHtml = pending.length ? `<details class="tv-detail"><summary>待完善确认逐管明细（含缺限值测厚 ${pending.length} 根）</summary><div class="tv-scroll"><table class="tv-matrix"><thead><tr><th>管段</th><th>实测 / 日期</th><th>待核原因</th></tr></thead><tbody>${pending.slice(0, 25).map(({code,point,info}) => `<tr><td>${button('tube',code,code)}</td><td>${mm(point.val)} mm · ${h(point.dateStr)}${point.datePrecision === '月' ? '（月精度）' : ''}</td><td>${h(info.reason)}</td></tr>`).join('')}</tbody></table></div>${pending.length > 25 ? '<p>仅预览前 25 根；完整清单见「壁厚裕量排序 → 不可判定」或点击图中「待进一步完善确认区」聚合簇。</p>' : ''}</details>` : '';
     if (!combinedPts.length) {
       return `<h4>四维换管决策象限图 · 壁厚裕量 × 多维劣化压力</h4><p class="tv-note">横轴为当前服役期检修实测裕量（mm），纵轴由硬度超界幅度与确认/待核缺陷合成。</p><p class="tv-empty">当前筛选范围暂无测厚、硬度或缺陷实测记录。</p>`;
     }
@@ -618,11 +995,176 @@
       </div>
       <div class="tv-quad-wrap">${svg}</div>
       ${selectedCluster ? quadrantClusterDetail(selectedCluster) : selected ? quadrantDetail(selected) : ''}
+      ${govHtml}
       ${pendingHtml}`;
+  }
+
+  /* 屏间横向风险剖面视图（沿炉左 L -> 炉右 R 找烟气走廊与成片劣化屏） */
+  function panelDetailHTML(bucket) {
+    const allItems = bucket.items.concat(bucket.pendingItems);
+    state.detailPage = Math.min(state.detailPage, Math.max(0, Math.ceil(allItems.length / PAGE) - 1));
+    const pageItems = allItems.slice(state.detailPage * PAGE, (state.detailPage + 1) * PAGE);
+    return `<section class="tv-detail" tabindex="-1" data-tv-detail>
+      <div class="tv-cockpit-bar">
+        <div><span class="tv-kicker">单屏解剖明细</span><h4>${h(drawingSurfaceLabel(bucket.sys))} · 第 ${h(bucket.label)}（已检 ${bucket.totalCount} 根 · 必换 ${bucket.replaceCount} · 复核 ${bucket.warnCount}）</h4></div>
+        <div class="tv-controls" style="margin:0;">${button('clear', '收起单屏明细')}</div>
+      </div>
+      <ol start="${state.detailPage * PAGE + 1}">${pageItems.map(p => `<li>
+        <strong>${h(p.code)}</strong> · ${p.pending ? '裕量 <strong>待完善</strong>' : `裕量 <strong>${p.margin >= 0 ? '+' : ''}${mm(p.margin)} mm</strong>`} · 压力 ${p.pressure} · ${h(p.reasons.join(' · '))}
+        <div class="tv-controls" style="margin:.3rem 0 0;">${button('tube', '展开联动诊断舱', p.code)}${basketButton(p.code)}${button('profile', '完整档案', p.code)}</div>
+      </li>`).join('')}</ol>
+      ${pager('detail-page', state.detailPage, allItems.length)}
+    </section>`;
+  }
+
+  function panelProfileChart() {
+    const panels = filteredPanelProfile();
+    if (!panels.length) {
+      return `<h4>屏间横向风险剖面图 · 沿炉左 → 炉右</h4><p class="tv-note">按受热面屏/片/墙位聚合在役管段的壁厚安全裕量分布（最薄极值、四分位区间与中位线）及硬度/缺陷叠加告警。</p><p class="tv-empty">当前筛选范围暂无可按屏聚合的实测记录。</p>`;
+    }
+    const activeSys = panels[0].sys;
+    const allSysChoices = [...new Set(panelProfileData().map(b => b.sys))];
+    const formalPanels = panels.filter(b => b.minMargin !== null);
+    const minY = formalPanels.length ? Math.min(-0.35, ...formalPanels.map(b => b.minMargin - 0.15)) : -0.4;
+    const maxY = formalPanels.length ? Math.max(0.85, ...formalPanels.map(b => b.maxMargin + 0.2)) : 1.0;
+    const W = 900, H = 370, padL = 62, padR = 26, padT = 38, padB = 56;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const sy = v => padT + plotH - ((v - minY) / Math.max(0.05, maxY - minY)) * plotH;
+    const y0 = sy(0), yNear = sy(0.20);
+    const step = plotW / Math.max(1, panels.length);
+    const toneOf = z => z === 'replace-now' ? 'var(--danger)' : z === 'inspect-priority' ? 'var(--warn)' : z === 'watch' ? 'var(--accent)' : z === 'pending-confirm' ? '#7c6ee6' : 'var(--ok)';
+
+    // 识别高危屏并给出扩检相邻 ±2 屏建议
+    const hotPanels = panels.filter(b => b.replaceCount > 0 || b.warnCount > 0);
+    const expandNums = new Set();
+    for (const hp of hotPanels) {
+      if (hp.num > 0) {
+        for (let d = -2; d <= 2; d++) {
+          if (d !== 0 && hp.num + d >= 1) expandNums.add(hp.num + d);
+        }
+      }
+    }
+    for (const hp of hotPanels) expandNums.delete(hp.num);
+    const expandLabels = [...expandNums].sort((a, b) => a - b).slice(0, 8).map(n => `${n}屏`);
+
+    const yTicks = [minY, 0, 0.2, 0.5, maxY].filter((v, i, arr) => i === 0 || i === arr.length - 1 || (v > minY + 0.08 && v < maxY - 0.08));
+    const svg = `<svg class="tv-quad-svg tv-panel-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="受热面屏间横向壁厚裕量与风险剖面图">
+      <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" rx="10" fill="url(#tvTechGrid)" stroke="var(--line)" stroke-opacity="0.55" />
+      <rect x="${padL}" y="${Math.min(padT + plotH, Math.max(padT, y0)).toFixed(1)}" width="${plotW}" height="${Math.max(0, padT + plotH - Math.max(padT, y0)).toFixed(1)}" fill="var(--danger)" fill-opacity="0.11" />
+      <rect x="${padL}" y="${Math.min(padT + plotH, Math.max(padT, yNear)).toFixed(1)}" width="${plotW}" height="${Math.max(0, Math.max(padT, y0) - Math.max(padT, yNear)).toFixed(1)}" fill="var(--warn)" fill-opacity="0.09" />
+      ${yTicks.map(v => `<line x1="${padL}" y1="${sy(v).toFixed(1)}" x2="${W - padR}" y2="${sy(v).toFixed(1)}" stroke="${v === 0 ? 'var(--danger)' : v === 0.2 ? 'var(--warn)' : 'var(--line)'}" stroke-width="${v === 0 ? '1.8' : '1'}" stroke-opacity="${v === 0 || v === 0.2 ? '0.85' : '0.3'}" stroke-dasharray="${v === 0.2 ? '6 4' : ''}" /><text x="${padL - 8}" y="${(sy(v) + 4).toFixed(1)}" text-anchor="end" fill="${v === 0 ? 'var(--danger)' : v === 0.2 ? 'var(--warn)' : 'var(--text-dim)'}" font-size="10" font-weight="${v === 0 || v === 0.2 ? '700' : '500'}">${v > 0 ? '+' : ''}${v.toFixed(2)}</text>`).join('')}
+      <text x="${W - padR - 8}" y="${(y0 - 5).toFixed(1)}" text-anchor="end" fill="var(--danger)" font-size="10" font-weight="700">必换底线 0.00mm</text>
+      <text x="${W - padR - 8}" y="${(yNear - 5).toFixed(1)}" text-anchor="end" fill="var(--warn)" font-size="10" font-weight="700">预警线 +0.20mm</text>
+      ${panels.map((b, idx) => {
+        const cx = padL + step * (idx + 0.5);
+        const colW = Math.max(8, Math.min(24, step * 0.56));
+        const active = state.panelKey === b.key;
+        const color = toneOf(b.tone);
+        const showTick = panels.length <= 20 || idx % Math.ceil(panels.length / 16) === 0 || b.replaceCount > 0 || active;
+        const alertDots = (b.hbAlert || b.dfAlert) ? `<circle cx="${cx.toFixed(1)}" cy="${(padT + 11).toFixed(1)}" r="4.2" fill="${b.dfAlert ? 'var(--danger)' : 'var(--warn)'}" /><title>硬度/缺陷叠加 ${b.hbAlert + b.dfAlert} 项</title>` : '';
+        let glyph = '';
+        if (b.minMargin !== null) {
+          const yMin = sy(b.minMargin), yMax = sy(b.maxMargin), y25 = sy(b.p25), y75 = sy(b.p75), yMed = sy(b.median);
+          const boxTop = Math.min(y25, y75), boxH = Math.max(4, Math.abs(y25 - y75));
+          glyph = `<line x1="${cx.toFixed(1)}" y1="${yMax.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${yMin.toFixed(1)}" stroke="${color}" stroke-width="2" stroke-opacity="0.75" />
+            <rect x="${(cx - colW / 2).toFixed(1)}" y="${boxTop.toFixed(1)}" width="${colW.toFixed(1)}" height="${boxH.toFixed(1)}" rx="4" fill="${color}" fill-opacity="${active ? '0.45' : '0.24'}" stroke="${color}" stroke-width="${active ? '2.2' : '1.4'}" />
+            <line x1="${(cx - colW / 2).toFixed(1)}" y1="${yMed.toFixed(1)}" x2="${(cx + colW / 2).toFixed(1)}" y2="${yMed.toFixed(1)}" stroke="${color}" stroke-width="2.2" />
+            <circle cx="${cx.toFixed(1)}" cy="${yMin.toFixed(1)}" r="${b.replaceCount > 0 ? '5.5' : '4.2'}" fill="${color}" stroke="var(--bg-1)" stroke-width="1.6" />`;
+        } else {
+          const cy = padT + plotH * 0.48;
+          glyph = `<rect x="${(cx - colW / 2).toFixed(1)}" y="${(cy - 16).toFixed(1)}" width="${colW.toFixed(1)}" height="32" rx="4" fill="#7c6ee6" fill-opacity="0.16" stroke="#7c6ee6" stroke-dasharray="3 2" />
+            <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.5" fill="#7c6ee6" />`;
+        }
+        return `<g class="tv-panel-col${active ? ' is-active' : ''}" data-tv="panel" data-key="${h(b.key)}" role="button" tabindex="0" aria-label="${h(`${drawingSurfaceLabel(b.sys)} ${b.label}，已检 ${b.totalCount} 根`)}">
+          <title>${h(`${drawingSurfaceLabel(b.sys)} · ${b.label} | 已检 ${b.totalCount} 根${b.minMargin !== null ? ` | 最薄裕量 ${b.minMargin >= 0 ? '+' : ''}${b.minMargin.toFixed(2)}mm | 中位 ${b.median >= 0 ? '+' : ''}${b.median.toFixed(2)}mm` : ' | 待补全正式限值'}${b.hbAlert || b.dfAlert ? ` | 硬度/缺陷异常 ${b.hbAlert + b.dfAlert} 项` : ''}`)}</title>
+          <rect x="${(cx - step / 2).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH}" fill="${active ? 'var(--accent)' : 'transparent'}" fill-opacity="${active ? '0.07' : '0'}" />
+          ${alertDots}
+          ${glyph}
+          ${showTick ? `<text x="${cx.toFixed(1)}" y="${padT + plotH + 17}" text-anchor="middle" fill="${active || b.replaceCount > 0 ? 'var(--text-hi)' : 'var(--text-dim)'}" font-size="9.5" font-weight="${active || b.replaceCount > 0 ? '700' : '500'}">${h(b.label)}</text>` : ''}
+        </g>`;
+      }).join('')}
+      <text x="${padL + plotW / 2}" y="${H - 10}" text-anchor="middle" fill="var(--text-hi)" font-size="11" font-weight="600">${h(drawingSurfaceLabel(activeSys))} · 沿炉宽方向屏/墙位横向分布（下端点=该屏最薄裕量，箱体=P25~P75，顶圆点=硬度/缺陷告警）</text>
+      <text x="16" y="${padT + plotH / 2}" text-anchor="middle" fill="var(--text-hi)" font-size="11" font-weight="600" transform="rotate(-90 16 ${padT + plotH / 2})">壁厚安全裕量（mm）</text>
+    </svg>`;
+
+    const selectedBucket = panels.find(b => b.key === state.panelKey);
+    const selectedTube = [...decisionPoints(), ...pendingConfirmPoints()].find(p => p.code === state.code);
+    const corridorBanner = hotPanels.length
+      ? `<div class="tv-corridor-alert"><strong>烟气走廊 / 高危屏识别：</strong>当前 ${h(drawingSurfaceLabel(activeSys))} 共发现 <strong>${hotPanels.length}</strong> 个风险屏（${h(hotPanels.slice(0, 6).map(b => b.label).join('、'))}${hotPanels.length > 6 ? ' 等' : ''}）${expandLabels.length ? `；建议下次停炉<strong>对称扩检相邻 ±2 屏</strong>（重点覆盖：${h(expandLabels.join('、'))}）` : ''}。</div>`
+      : `<div class="tv-corridor-alert is-ok"><strong>横向分布平稳：</strong>当前 ${h(drawingSurfaceLabel(activeSys))} 已检 ${panels.length} 个屏/位均未触及换管预警线。</div>`;
+
+    return `<h4>屏间横向风险剖面图 · ${h(drawingSurfaceLabel(activeSys))}（共 ${panels.length} 个已检屏/位）</h4>
+      <p class="tv-note">把离散单管还原回锅炉炉宽空间顺序（L→R），一眼区分「烟气偏流/超温导致的成片减薄走廊」与「局部吹灰/焊口单根异常」。点击任意屏柱展开该屏全部管段。</p>
+      ${!state.surface && allSysChoices.length > 1 ? `<div class="tv-controls" role="group" aria-label="快速切换剖面受热面"><span class="tv-note" style="margin:0;">当前自动聚焦主受热面，可切换：</span>${allSysChoices.map(s => button('pick-surface', drawingSurfaceLabel(s), s, pressed(s === activeSys))).join('')}</div>` : ''}
+      ${corridorBanner}
+      <div class="tv-quad-wrap">${svg}</div>
+      ${selectedTube ? quadrantDetail(selectedTube) : selectedBucket ? panelDetailHTML(selectedBucket) : ''}`;
+  }
+
+  /* 跨检修周期劣化对比视图（上期 -> 本期哑铃图，抓快减薄隐患管） */
+  function outageDeltaChart() {
+    const model = filteredOutageDelta();
+    const isThick = state.deltaKind !== 'hardness';
+    const list = isThick ? model.thicknessRows : model.hardnessRows;
+    state.page = Math.min(state.page, Math.max(0, Math.ceil(list.length / PAGE) - 1));
+    const rows = list.slice(state.page * PAGE, (state.page + 1) * PAGE);
+    const selectedCode = state.code;
+    const selectedPt = selectedCode ? ([...decisionPoints(), ...pendingConfirmPoints()].find(p => p.code === selectedCode)) : null;
+
+    let scaleMin = 0, scaleMax = 10;
+    if (rows.length) {
+      const vals = rows.flatMap(r => isThick ? [r.prev.val, r.curr.val, ...(Number.isFinite(r.threshold) ? [r.threshold] : [])] : [r.prev.val, r.curr.val, ...(r.ref ? [r.ref.low, r.ref.high] : [])]);
+      const pad = isThick ? 0.35 : 15;
+      scaleMin = Math.min(...vals) - pad;
+      scaleMax = Math.max(...vals) + pad;
+    }
+    const xPct = v => Math.max(2, Math.min(98, 3 + 94 * ((v - scaleMin) / Math.max(0.1, scaleMax - scaleMin))));
+
+    return `<h4>跨检修周期劣化对比（上期 → 本期实测哑铃图）</h4>
+      <p class="tv-note">自动筛选当前服役期内有 <strong>≥2 个停炉批次/日期</strong>实测记录的在役管段，直接对比最近两次停炉实测差值（兼容月精度检修批次，不虚构日级斜率），抓出看似有余量但跨期快速减薄/硬化的隐患管。</p>
+      <div class="tv-controls" role="group" aria-label="跨期对比指标">
+        ${button('delta-kind', `壁厚跨期减薄排行 (${model.thicknessRows.length} 根)`, 'thickness', pressed(isThick))}
+        ${button('delta-kind', `硬度跨期变化排行 (${model.hardnessRows.length} 根)`, 'hardness', pressed(!isThick))}
+      </div>
+      ${!rows.length ? `<p class="tv-empty">当前筛选范围暂无具备 ≥2 期停炉${isThick ? '测厚' : '硬度'}记录的管段（单期新导入数据请查看「换管决策象限」或「屏间风险剖面」）。</p>` : `
+      <div class="tv-legend">
+        <span><i class="tv-dot" style="background:var(--text-dim);border-radius:50%;"></i>空心圆：上期实测</span>
+        <span><i class="tv-dot confirmed"></i>实心圆：本期最新实测</span>
+        ${isThick ? '<span><i class="tv-swatch replace"></i>竖红线：该管材料库理论下限</span>' : '<span><i class="tv-swatch normal"></i>浅色带：材质硬度参考区间</span>'}
+      </div>
+      <div class="tv-ranks tv-dumbbell-list">
+        ${rows.map((r, i) => {
+          const x1 = xPct(r.prev.val), x2 = xPct(r.curr.val);
+          const left = Math.min(x1, x2), width = Math.max(0.8, Math.abs(x2 - x1));
+          const worsening = isThick ? r.delta < -0.15 : Math.abs(r.delta) >= 18;
+          const critical = isThick ? (r.margin !== null && r.margin <= 0.20) || r.delta <= -0.40 : (r.ref && (r.curr.val > r.ref.high || r.curr.val < r.ref.low));
+          const tone = critical ? 'replace' : worsening ? 'replace-soon' : 'normal';
+          const deltaStr = isThick
+            ? `${r.delta > 0 ? '+' : ''}${mm(r.delta)} mm（${r.prev.val}→${r.curr.val}）`
+            : `${r.delta > 0 ? '+' : ''}${Math.round(r.delta)} HB（${Math.round(r.prev.val)}→${Math.round(r.curr.val)}）`;
+          const threshMark = isThick && Number.isFinite(r.threshold)
+            ? `<i class="tv-db-thresh" style="left:${xPct(r.threshold)}%" title="理论下限 ${mm(r.threshold)}mm"></i>`
+            : (!isThick && r.ref ? `<span class="tv-hb-band" style="left:${xPct(r.ref.low)}%;width:${Math.max(2, xPct(r.ref.high) - xPct(r.ref.low))}%"></span>` : '');
+          return `<button type="button" class="tv-rank tv-db-row" data-tv="tube" data-key="${h(r.code)}" ${pressed(state.code === r.code)}>
+            <span class="tv-code">${state.page * PAGE + i + 1}. ${h(r.code)}<small class="tv-db-period">${h(r.prev.dateStr)} → ${h(r.curr.dateStr)}</small></span>
+            <span class="tv-track tv-db-track" aria-hidden="true">
+              ${threshMark}
+              <i class="tv-db-bar ${tone}" style="left:${left}%;width:${width}%"></i>
+              <i class="tv-db-prev" style="left:${x1}%"></i>
+              <i class="tv-db-curr ${tone}" style="left:${x2}%"></i>
+            </span>
+            <span class="tv-value"><strong>${h(deltaStr)}</strong>${isThick && r.margin !== null ? ` · 裕量 ${r.margin >= 0 ? '+' : ''}${mm(r.margin)}mm` : ''}</span>
+          </button>`;
+        }).join('')}
+      </div>`}
+      ${pager('page', state.page, list.length)}
+      ${selectedPt ? quadrantDetail(selectedPt) : ''}`;
   }
   function report() {
     const scope = unitName()+' · '+surfaceName()+' · '+(
       state.mode === 'quadrant' ? '在役管段壁厚裕量×硬度/缺陷叠加决策象限'
+      : state.mode === 'panel-profile' ? '受热面屏间横向壁厚裕量与风险剖面'
+      : state.mode === 'outage-delta' ? '在役管段跨检修周期劣化实测对比'
       : state.mode === 'margin' ? '当前服役期最近日精度实测；同日取最小值'
       : state.mode === 'hardness' ? '当前服役期最近硬度实测对照材质参考区间'
       : '全服役历史 · 本地检测与检修文本'
@@ -631,6 +1173,29 @@
     if (state.mode === 'quadrant') {
       const rows = filteredDecisionPoints().map(p => [p.code, p.zoneLabel, `${p.margin >= 0 ? '+' : ''}${mm(p.margin)}`, String(p.pressure), p.reasons.join('；')]);
       payload = { title: '四维换管决策象限', scope, unit: 'mm / 指数', columns: ['管段', '决策分区', '壁厚裕量(mm)', '劣化压力', '依据'], rows };
+    } else if (state.mode === 'panel-profile') {
+      const rows = filteredPanelProfile().map(b => [
+        drawingSurfaceLabel(b.sys), b.label, String(b.totalCount),
+        b.minMargin !== null ? `${b.minMargin >= 0 ? '+' : ''}${mm(b.minMargin)}` : '待完善',
+        b.median !== null ? `${b.median >= 0 ? '+' : ''}${mm(b.median)}` : '—',
+        String(b.replaceCount), String(b.warnCount), b.worstCode || '—'
+      ]);
+      payload = { title: '屏间横向风险剖面', scope, unit: 'mm / 根', columns: ['受热面', '屏/墙位', '已检根数', '最薄裕量(mm)', '中位裕量(mm)', '必换数', '复核数', '代表管段'], rows };
+    } else if (state.mode === 'outage-delta') {
+      const isThick = state.deltaKind !== 'hardness';
+      const list = isThick ? filteredOutageDelta().thicknessRows : filteredOutageDelta().hardnessRows;
+      const rows = list.map(r => [
+        r.code, `${r.prev.dateStr} → ${r.curr.dateStr}`,
+        String(r.prev.val), String(r.curr.val),
+        isThick ? `${r.delta > 0 ? '+' : ''}${mm(r.delta)}` : `${r.delta > 0 ? '+' : ''}${Math.round(r.delta)}`,
+        isThick ? (r.margin !== null ? `${r.margin >= 0 ? '+' : ''}${mm(r.margin)}` : '待完善') : (r.ref ? `${r.ref.low}~${r.ref.high}` : '—')
+      ]);
+      payload = {
+        title: isThick ? '跨检修周期壁厚减薄对比' : '跨检修周期硬度变化对比',
+        scope, unit: isThick ? 'mm' : 'HB',
+        columns: ['管段', '对比周期', '上期实测', '本期实测', '跨期变化', isThick ? '当前裕量(mm)' : '材质参考区间'],
+        rows
+      };
     } else if (state.mode === 'margin') {
       const rows = filteredMargins()[state.group].map(({code,point,info,warning})=>[code,point.dateStr,String(point.val),pipe(info),mm(info.threshold),mm(warning.margin),info.reason || warning.label,info.source]);
       payload={title:'在役壁厚裕量 · '+(state.group === 'known' ? '可排序' : '不可判定'),scope,unit:'mm',columns:['管段','测量日期','实测','管型','下限','裕量','判定','阈值来源'],rows};
@@ -642,6 +1207,17 @@
       payload={title:'缺陷证据矩阵',scope,unit:'条观察',columns:['受热面','观察类型',...Object.values(assertions)],rows};
     }
     window.addOperationalVizToReport(payload);
+  }
+  function jumpToMaterialLibrary(sys) {
+    const sysToComp = { SLB: 'ww', RSH: 'rsh', WSH: 'wsh', DGRQ: 'lsh', DPGRQ: 'psh', PSGRQ: 'hsh-p', GGRQ: 'hsh', DZRQ: 'lrh', GZRQ: 'hrh', SMQ: 'eco' };
+    if (typeof switchView === 'function') switchView('components');
+    else document.querySelector('[data-view="components"]')?.click();
+    const tabKey = sysToComp[sys] || '';
+    if (tabKey) {
+      const tabBtn = document.querySelector(`#view-components [data-comp="${tabKey}"], .comp-tab[data-comp="${tabKey}"]`);
+      if (tabBtn) tabBtn.click();
+      else if (typeof renderMaterialLibrary === 'function') renderMaterialLibrary(tabKey);
+    }
   }
   function openLocal(code, trend) {
     byId('lcCustomCode').value = code;
@@ -657,14 +1233,33 @@
     setAIVisibilityStatus('已按当前服役期的本地有效测厚记录展示模型结果。','info');
     scrollToAIResults();
   }
-  function resetSelection() { state.code=''; state.cell=''; state.qCluster=''; state.detailPage=0; }
+  function resetSelection() { state.code=''; state.cell=''; state.qCluster=''; state.panelKey=''; state.detailPage=0; }
   function onClick(event) {
     const b = event.target.closest('[data-tv]');
     if (!b) return;
     const {tv:action,key} = b.dataset;
-    const returnTo = action === 'clear' ? (state.mode === 'findings' ? ['cell',state.cell] : state.qCluster ? ['qcluster',state.qCluster] : ['tube',state.code]) : [action,key];
+    const returnTo = action === 'clear' ? (state.mode === 'findings' ? ['cell',state.cell] : state.qCluster ? ['qcluster',state.qCluster] : state.panelKey ? ['panel',state.panelKey] : ['tube',state.code]) : [action,key];
     if (action==='report') { report(); return; }
     if (action==='profile' || action==='trend') { openLocal(key,action==='trend'); return; }
+    if (action==='edit-mat') { if (typeof openEditMaterialStock === 'function') openEditMaterialStock(key); return; }
+    if (action==='jump-mat') { jumpToMaterialLibrary(key); return; }
+    if (action==='basket-open') { state.basketOpen = !state.basketOpen; }
+    if (action==='basket-toggle') { toggleBasket(key); }
+    if (action==='basket-clear') { saveBasket([]); safeToast('已清空停炉候选篮', 'info'); }
+    if (action==='basket-csv') { exportBasketCSV(); return; }
+    if (action==='basket-report') { pushBasketToReport(); return; }
+    if (action==='set-pipe') {
+      const [c, pType] = String(key || '').split('|');
+      if (c && pType) {
+        window.__tubePipeTypes = window.__tubePipeTypes || {};
+        window.__tubePipeTypes[normalizedTubeCode(c)] = pType;
+        window.__tubePipeTypes[c] = pType;
+        if (typeof invalidateTubeDataCache === 'function') invalidateTubeDataCache();
+      }
+    }
+    if (action==='pick-surface') { state.surface = key; state.page = 0; resetSelection(); }
+    if (action==='delta-kind') { state.deltaKind = key; state.page = 0; resetSelection(); }
+    if (action==='panel') { state.panelKey = state.panelKey === key ? '' : key; state.code = ''; state.detailPage = 0; }
     if (action==='mode' || action==='group') { state[action]=key; state.page=0; resetSelection(); }
     if (action==='qzone') { state.qZone = state.qZone === key && key !== 'all' ? 'all' : key; resetSelection(); }
     if (action==='qzoom') { state.qZoom = key; resetSelection(); }
@@ -677,7 +1272,7 @@
     refresh();
     const host = state.mode === 'findings' ? byId('tubeFindingsMatrix') : byId('tubeMarginRanking');
     const controls = [...byId('tubeMarginRanking').querySelectorAll('[data-tv]'), ...byId('tubeFindingsMatrix').querySelectorAll('[data-tv]')];
-    const focus = ['cell','tube','qcluster','detail-page'].includes(action) ? host.querySelector('[data-tv-detail]') :
+    const focus = ['cell','tube','qcluster','panel','detail-page'].includes(action) ? host.querySelector('[data-tv-detail]') :
       controls.find(el=>el.dataset.tv===returnTo[0] && el.dataset.key===returnTo[1] && !el.disabled) ||
       (action === 'page' ? host.querySelector('.tv-rank') : null) || host.querySelector('button:not(:disabled)');
     focus?.focus();
@@ -693,10 +1288,18 @@
       state.page=0; resetSelection(); refresh(); rank.querySelector(`[data-tv-${filter}]`)?.focus();
     };
     const showFindings = state.mode === 'findings';
-    const primary = state.mode === 'quadrant' ? quadrantChart() : state.mode === 'margin' ? marginChart() : state.mode === 'hardness' ? hardnessChart() : '';
+    const primary = state.mode === 'quadrant' ? quadrantChart()
+      : state.mode === 'panel-profile' ? panelProfileChart()
+      : state.mode === 'outage-delta' ? outageDeltaChart()
+      : state.mode === 'margin' ? marginChart()
+      : state.mode === 'hardness' ? hardnessChart()
+      : '';
     rank.innerHTML=`<div class="card tube-viz">${header()}${primary}</div>`;
     matrix.hidden=!showFindings;
     matrix.innerHTML=showFindings ? `<div class="card tube-viz">${matrixChart()}</div>` : '';
+    if (state.code && typeof window !== 'undefined' && window.BTQuadTimeline && typeof window.BTQuadTimeline.hydrateThermal === 'function') {
+      setTimeout(() => window.BTQuadTimeline.hydrateThermal(), 25);
+    }
   }
   window.BTTubeViz={refresh};
   // Also supports direct hash navigation when app-v7.9.js initialized before this script.

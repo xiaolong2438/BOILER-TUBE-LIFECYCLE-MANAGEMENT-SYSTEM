@@ -255,7 +255,271 @@
   .tv-quad-wrap::after, .tv-q-dot, .tv-q-pulse, .qt-line, .qt-area, .qt-pt, .qt-bar, .qt-pulse { animation: none !important; stroke-dashoffset: 0; }
 }
 @media (max-width: 820px) {
-  .tv-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tv-kpi-strip, .tv-kpi-strip.tv-kpi-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* ========== 高阶驾驶舱扩展：候选篮、双栏联动诊断舱、屏间剖面、跨期哑铃、数据治理看板 ========== */
+.tv-basket-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+}
+.tv-basket-trigger strong {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: .74rem;
+  background: var(--surface-sunken, rgba(120,140,160,.15));
+  color: var(--text-hi, var(--text));
+}
+.tv-basket-trigger.has-items {
+  border-color: color-mix(in srgb, var(--warn) 55%, var(--line));
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg-1, transparent));
+}
+.tv-basket-trigger.has-items strong {
+  background: var(--warn);
+  color: #fff;
+}
+.tv-btn-basket.is-picked {
+  border-color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, var(--bg-1, transparent));
+  color: var(--ok);
+  font-weight: 700;
+}
+.tv-btn-primary {
+  border-color: #7c6ee6;
+  background: color-mix(in srgb, #7c6ee6 14%, var(--bg-1, transparent));
+  color: #7c6ee6;
+  font-weight: 700;
+}
+.tv-btn-primary:hover {
+  background: #7c6ee6;
+  color: #fff;
+}
+.tv-basket-drawer {
+  margin: .65rem 0 .85rem;
+  padding: .85rem 1rem;
+  border-radius: 12px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--warn) 7%, var(--bg-1, #fff)), var(--bg-1, #fff));
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+  box-shadow: 0 8px 24px rgba(14, 52, 72, .07);
+}
+.tv-basket-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .5rem 1rem;
+  margin-bottom: .65rem;
+}
+.tv-basket-head strong {
+  display: block;
+  font-size: .92rem;
+  color: var(--text-hi, var(--text));
+}
+
+/* 双栏联动诊断舱 */
+.tv-cockpit {
+  margin-top: .95rem;
+  padding: 1rem 1.1rem;
+  border-radius: 13px;
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--line));
+  background: linear-gradient(160deg, color-mix(in srgb, var(--accent) 6%, var(--bg-1, #fff)), var(--bg-1, #fff));
+  box-shadow: 0 10px 28px rgba(10, 42, 66, .08);
+}
+.tv-cockpit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .6rem 1rem;
+  padding-bottom: .7rem;
+  margin-bottom: .8rem;
+  border-bottom: 1px solid var(--line-subtle, var(--line));
+}
+.tv-cockpit-bar h4 {
+  margin: .1rem 0 0;
+  font-size: 1.02rem;
+}
+.tv-cockpit-grid {
+  display: grid;
+  grid-template-columns: minmax(290px, 0.92fr) minmax(360px, 1.38fr);
+  gap: 1rem;
+  align-items: start;
+}
+.tv-cockpit-grid.is-single {
+  grid-template-columns: 1fr;
+}
+@media (max-width: 1080px) {
+  .tv-cockpit-grid { grid-template-columns: 1fr; }
+}
+.tv-cockpit-evidence p {
+  margin: 0 0 .5rem;
+  font-size: .86rem;
+  line-height: 1.55;
+}
+.tv-cockpit-quad .qt-panel {
+  margin: 0;
+}
+.tv-zone-pill {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: .74rem;
+  font-weight: 750;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.tv-zp-replace-now { background: color-mix(in srgb, var(--danger) 15%, transparent); color: var(--danger); }
+.tv-zp-inspect-priority { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+.tv-zp-safe { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+.tv-zp-pending-confirm { background: rgba(124, 110, 230, .15); color: #7c6ee6; }
+
+.tv-cockpit-forecast {
+  margin-top: .7rem;
+  padding: .72rem .85rem;
+  border-radius: 10px;
+  background: var(--surface-sunken, rgba(120,140,160,.08));
+  border: 1px solid var(--line-subtle, var(--line));
+}
+.tv-cf-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: .55rem;
+  font-size: .78rem;
+  font-weight: 700;
+  color: var(--text-dim);
+}
+.tv-cf-pipe { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px; font-weight: 500; }
+.tv-cf-pipe .tv-button { padding: 2px 8px; font-size: .72rem; }
+.tv-cf-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .5rem .7rem;
+}
+.tv-cf-grid div {
+  padding: .42rem .58rem;
+  border-radius: 8px;
+  background: var(--bg-1, rgba(255,255,255,.5));
+  border: 1px solid var(--line-subtle, var(--line));
+}
+.tv-cf-grid small { display: block; font-size: .69rem; color: var(--text-dim); }
+.tv-cf-grid strong { font-size: .86rem; color: var(--text-hi, var(--text)); font-variant-numeric: tabular-nums; }
+
+/* 待完善确认 · 按规格聚合数据治理看板 */
+.tv-gov-strip {
+  margin-top: .9rem;
+  padding: .85rem 1rem;
+  border-radius: 12px;
+  background: linear-gradient(145deg, rgba(124, 110, 230, .08), var(--bg-1, transparent));
+  border: 1px solid rgba(124, 110, 230, .35);
+}
+.tv-gov-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-bottom: .65rem;
+}
+.tv-gov-head strong { font-size: .88rem; color: var(--text-hi, var(--text)); }
+.tv-gov-head span { font-size: .76rem; color: var(--text-dim); }
+.tv-gov-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+  gap: .65rem;
+}
+.tv-gov-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: .68rem .82rem;
+  border-radius: 10px;
+  background: var(--bg-1, #fff);
+  border: 1px solid var(--line-subtle, var(--line));
+  border-inline-start: 3px solid #7c6ee6;
+}
+.tv-gov-top { display: flex; align-items: center; justify-content: space-between; }
+.tv-gov-badge { font-size: .72rem; font-weight: 700; color: #7c6ee6; }
+.tv-gov-top strong { font-size: .95rem; font-weight: 800; color: var(--text-hi, var(--text)); }
+.tv-gov-spec { font-size: .84rem; font-weight: 700; color: var(--text-hi, var(--text)); font-family: 'Consolas', system-ui, sans-serif; }
+.tv-gov-reason { font-size: .74rem; color: var(--text-dim); margin-bottom: 4px; }
+.tv-gov-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; }
+.tv-gov-actions .tv-button { padding: 3px 9px; font-size: .74rem; }
+
+/* 屏间横向剖面 & 烟气走廊提示条 */
+.tv-panel-col { cursor: pointer; transition: opacity .16s ease; }
+.tv-panel-col:hover rect { stroke-width: 2.2px; }
+.tv-corridor-alert {
+  margin: .45rem 0 .7rem;
+  padding: .58rem .85rem;
+  border-radius: 10px;
+  font-size: .82rem;
+  line-height: 1.5;
+  background: color-mix(in srgb, var(--warn) 11%, var(--bg-1, transparent));
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+  color: var(--text-hi, var(--text));
+}
+.tv-corridor-alert.is-ok {
+  background: color-mix(in srgb, var(--ok) 10%, var(--bg-1, transparent));
+  border-color: color-mix(in srgb, var(--ok) 35%, var(--line));
+}
+
+/* 跨检修周期劣化哑铃图 */
+.tv-db-track::before,
+.tv-db-track::after { content: none !important; display: none !important; }
+.tv-db-row .tv-code { display: flex; flex-direction: column; gap: 1px; }
+.tv-db-period { font-size: .69rem; font-weight: 500; color: var(--text-dim); }
+.tv-db-track { position: relative; height: 18px; border-radius: 999px; background: var(--surface-sunken, rgba(120,140,160,.12)); }
+.tv-db-bar {
+  position: absolute;
+  top: 7px;
+  height: 4px;
+  border-radius: 4px;
+  background: var(--accent);
+  opacity: .78;
+}
+.tv-db-bar.replace { background: var(--danger); }
+.tv-db-bar.replace-soon { background: var(--warn); }
+.tv-db-bar.normal { background: var(--ok); }
+.tv-db-prev, .tv-db-curr {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+.tv-db-prev {
+  background: var(--bg-1, #fff);
+  border: 2px solid var(--text-dim);
+  z-index: 1;
+}
+.tv-db-curr {
+  width: 12px;
+  height: 12px;
+  background: var(--ok);
+  border: 2px solid var(--bg-1, #fff);
+  box-shadow: 0 1px 4px rgba(0,0,0,.22);
+  z-index: 2;
+}
+.tv-db-curr.replace { background: var(--danger); }
+.tv-db-curr.replace-soon { background: var(--warn); }
+.tv-db-thresh {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  width: 2px;
+  background: var(--danger);
+  z-index: 3;
 }
 
 /* 零基准裕量 & 硬度劣化画布 */
