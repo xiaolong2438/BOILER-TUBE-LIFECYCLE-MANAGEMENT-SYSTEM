@@ -356,13 +356,79 @@
     }
     return clusters;
   }
+  function fallbackQuadrantChart(pending) {
+    const hbMap = new Map(filteredHardness().known.map(r => [r.code, r]));
+    const defectMap = new Map();
+    for (const c of filteredFindings().cells.values()) {
+      for (const f of c.confirmed) { const cur = defectMap.get(f.code) || { confirmed: 0, uncertain: 0 }; cur.confirmed++; defectMap.set(f.code, cur); }
+      for (const f of c.uncertain) { const cur = defectMap.get(f.code) || { confirmed: 0, uncertain: 0 }; cur.uncertain++; defectMap.set(f.code, cur); }
+    }
+    const refPts = pending.map(({ code, point, info }) => {
+      const hb = hbMap.get(code) || null;
+      const df = defectMap.get(code) || { confirmed: 0, uncertain: 0 };
+      const hbP = hb && hb.deviation > 0 ? Math.min(45, Math.round(hb.deviation * 1.4)) : 0;
+      const dfP = Math.min(55, df.confirmed * 28 + df.uncertain * 12);
+      const pressure = Math.min(100, hbP + dfP);
+      const nominal = Number(info.nominalWall);
+      const ratio = Number.isFinite(nominal) && nominal > 0 ? (point.val / nominal) * 100 : null;
+      const zone = (ratio !== null && ratio <= 80) ? 'replace-now' : (pressure >= 25 || (ratio !== null && ratio <= 85)) ? 'inspect-priority' : pressure > 0 ? 'watch' : 'safe';
+      const zoneLabel = { 'replace-now': '壁厚留存偏低（参考）', 'inspect-priority': '重点复核（参考）', watch: '持续跟踪（参考）', safe: '留存充裕（参考）' }[zone];
+      return { code, val: point.val, nominal, ratio, dateStr: point.dateStr, reason: info.reason, pressure, zone, zoneLabel, hb, df };
+    }).filter(p => p.ratio !== null);
+    if (!refPts.length) return '';
+    const W = 880, H = 360, padL = 64, padR = 30, padT = 32, padB = 46;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const minX = Math.min(72, ...refPts.map(p => p.ratio - 3));
+    const maxX = Math.max(105, ...refPts.map(p => p.ratio + 3));
+    const sx = v => padL + ((v - minX) / Math.max(1, maxX - minX)) * plotW;
+    const sy = v => padT + plotH - (Math.max(0, Math.min(100, v)) / 100) * plotH;
+    const x80 = sx(80), x85 = sx(85), ySplit = sy(25);
+    const toneOf = z => z === 'replace-now' ? 'var(--danger)' : z === 'inspect-priority' ? 'var(--warn)' : z === 'watch' ? 'var(--accent)' : 'var(--ok)';
+    const clusters = [];
+    for (const p of refPts) {
+      const x = sx(p.ratio), y = sy(p.pressure);
+      let hit = null;
+      if (refPts.length > 10) {
+        for (const c of clusters) {
+          if (c.zone === p.zone && Math.hypot(c.x - x, c.y - y) <= 22) { hit = c; break; }
+        }
+      }
+      if (hit) { const n = hit.items.length; hit.x = (hit.x * n + x) / (n + 1); hit.y = (hit.y * n + y) / (n + 1); hit.items.push(p); }
+      else clusters.push({ id: `ref-${clusters.length}`, x, y, zone: p.zone, zoneLabel: p.zoneLabel, items: [p] });
+    }
+    const ticks = [Math.round(minX), 80, 85, 95, Math.round(maxX)].filter((v, i, a) => i === 0 || i === a.length - 1 || (v > minX + 3 && v < maxX - 3));
+    return `<div class="tv-quad-wrap"><svg class="tv-quad-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="参考象限图：实测壁厚留存率与劣化压力">
+      <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" rx="10" fill="var(--surface-sunken, rgba(127,127,127,.06))" stroke="var(--line)" stroke-opacity="0.55" />
+      <rect x="${padL}" y="${padT}" width="${Math.max(0, x80 - padL).toFixed(1)}" height="${plotH}" rx="10" fill="var(--danger)" fill-opacity="0.10" />
+      <rect x="${Math.max(padL, x80).toFixed(1)}" y="${padT}" width="${Math.max(0, x85 - Math.max(padL, x80)).toFixed(1)}" height="${plotH}" fill="var(--warn)" fill-opacity="0.09" />
+      <rect x="${Math.max(padL, x85).toFixed(1)}" y="${ySplit.toFixed(1)}" width="${Math.max(0, W - padR - Math.max(padL, x85)).toFixed(1)}" height="${Math.max(0, padT + plotH - ySplit).toFixed(1)}" fill="var(--ok)" fill-opacity="0.07" />
+      ${[0, 25, 50, 75, 100].map(v => `<line x1="${padL}" y1="${sy(v).toFixed(1)}" x2="${W - padR}" y2="${sy(v).toFixed(1)}" stroke="var(--line)" stroke-opacity="0.32" stroke-dasharray="${v === 25 ? '6 4' : ''}" /><text x="${padL - 10}" y="${(sy(v) + 4).toFixed(1)}" text-anchor="end" fill="var(--text-dim)" font-size="10.5">${v}</text>`).join('')}
+      ${ticks.map(v => `<text x="${sx(v).toFixed(1)}" y="${padT + plotH + 17}" text-anchor="middle" fill="${v === 80 ? 'var(--danger)' : v === 85 ? 'var(--warn)' : 'var(--text-dim)'}" font-size="10">${v}%</text>`).join('')}
+      <line x1="${x80.toFixed(1)}" y1="${padT}" x2="${x80.toFixed(1)}" y2="${padT + plotH}" stroke="var(--danger)" stroke-width="1.6" stroke-dasharray="5 4" />
+      <line x1="${x85.toFixed(1)}" y1="${padT}" x2="${x85.toFixed(1)}" y2="${padT + plotH}" stroke="var(--warn)" stroke-width="1.4" stroke-dasharray="5 4" />
+      <text x="${(x80 + 6).toFixed(1)}" y="${padT + 18}" fill="var(--danger)" font-size="10.5" font-weight="700">参考线 80% 名义壁厚</text>
+      <text x="${W - padR - 10}" y="${padT + 18}" text-anchor="end" fill="var(--text-dim)" font-size="10.5">参考视图（待材料库补录正式限值后切回正式裕量）</text>
+      <text x="${padL + plotW / 2}" y="${H - 8}" text-anchor="middle" fill="var(--text-hi)" font-size="11.5" font-weight="600">实测壁厚留存率 = 实测壁厚 ÷ 名义壁厚（%，参考口径）</text>
+      <text x="16" y="${padT + plotH / 2}" text-anchor="middle" fill="var(--text-hi)" font-size="11" font-weight="600" transform="rotate(-90 16 ${padT + plotH / 2})">硬度 / 缺陷叠加压力指数</text>
+      ${clusters.map(c => {
+        const cx = c.x.toFixed(1), cy = c.y.toFixed(1), p = c.items[0];
+        if (c.items.length > 1) {
+          const r = Math.min(22, 11 + Math.round(Math.sqrt(c.items.length) * 2.2));
+          return `<g class="tv-q-dot tv-q-cluster" data-tv="profile" data-key="${h(p.code)}" role="button" tabindex="0"><title>${h(`${c.zoneLabel} · 聚合 ${c.items.length} 根（代表管段 ${p.code}，留存 ${p.ratio.toFixed(1)}%）`)}</title><circle cx="${cx}" cy="${cy}" r="${r}" fill="${toneOf(c.zone)}" fill-opacity="0.85" stroke="var(--bg-1)" stroke-width="2.2" /><text x="${cx}" y="${(c.y + 4).toFixed(1)}" text-anchor="middle" fill="#fff" font-size="11" font-weight="800">${c.items.length}</text></g>`;
+        }
+        return `<g class="tv-q-dot" data-tv="profile" data-key="${h(p.code)}" role="button" tabindex="0"><title>${h(`${p.code} | 实测 ${p.val}mm / 名义 ${p.nominal}mm（${p.ratio.toFixed(1)}%）| ${p.reason}`)}</title><circle cx="${cx}" cy="${cy}" r="7.5" fill="${toneOf(p.zone)}" fill-opacity="0.86" stroke="var(--bg-1)" stroke-width="2" /></g>`;
+      }).join('')}
+    </svg></div>`;
+  }
+
   function quadrantChart() {
     const allPts = filteredDecisionPoints();
     const counts = allPts.reduce((acc, p) => (acc[p.zone]++, acc), { 'replace-now': 0, 'inspect-priority': 0, watch: 0, safe: 0 });
     const pending = filteredMargins().unknown;
     const pendingHtml = pending.length ? `<details class="tv-detail" ${!allPts.length ? 'open' : ''}><summary>有测厚、暂不能计算裕量：${pending.length} 根</summary><div class="tv-scroll"><table class="tv-matrix"><thead><tr><th>管段</th><th>实测 / 日期</th><th>待核原因</th></tr></thead><tbody>${pending.slice(0, 25).map(({code,point,info}) => `<tr><td>${button('profile',code,code)}</td><td>${mm(point.val)} mm · ${h(point.dateStr)}${point.datePrecision === '月' ? '（月精度）' : ''}</td><td>${h(info.reason)}</td></tr>`).join('')}</tbody></table></div>${pending.length > 25 ? '<p>仅预览前 25 根；完整清单见「壁厚裕量排序 → 不可判定」或加入报告。</p>' : ''}</details>` : '';
     if (!allPts.length) {
-      return `<h4>四维换管决策象限图 · 壁厚裕量 × 多维劣化压力</h4><p class="tv-note">横轴为当前服役期检修实测裕量（mm）。月精度可用于静态比较，不参与寿命拟合。</p><p class="tv-empty">当前筛选范围没有可计算裕量的管段。</p>${pendingHtml}`;
+      const fallbackSvg = fallbackQuadrantChart(pending);
+      return `<h4>四维换管决策象限图 · 壁厚裕量 × 多维劣化压力</h4><p class="tv-note">${fallbackSvg ? `当前筛选范围有 ${pending.length} 根测厚记录暂缺材料库正式限值，已自动按「实测壁厚 ÷ 名义壁厚（留存率）」生成参考象限图；在「受热面材料库」补录正式限值后将自动切换为正式裕量。` : '横轴为当前服役期检修实测裕量（mm）。月精度可用于静态比较，不参与寿命拟合。'}</p>${fallbackSvg || '<p class="tv-empty">当前筛选范围没有可计算裕量的管段。</p>'}${pendingHtml}`;
     }
     const zonePts = state.qZone === 'all' ? allPts
       : state.qZone === 'risk' ? allPts.filter(p => p.zone !== 'safe')
