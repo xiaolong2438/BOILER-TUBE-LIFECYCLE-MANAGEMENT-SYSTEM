@@ -5220,7 +5220,7 @@ function resolveMaterialTheoryThickness(code, pipeType) {
   return info;
 }
 function resolveTubeTheoryThreshold(code, pipeType) { return resolveMaterialTheoryThickness(code, pipeType); }
-function selectedTubePipeType(code) { return window.__tubePipeTypes?.[normalizedTubeCode(code)] ?? window.__tubePipeTypes?.[code] ?? (parseTubeCode(code)?.partKind === 'W' ? 'bend' : undefined); }
+function selectedTubePipeType(code) { const k = parseTubeCode(code)?.partKind; return window.__tubePipeTypes?.[normalizedTubeCode(code)] ?? window.__tubePipeTypes?.[code] ?? (k === 'W' ? 'bend' : (k === 'Q' || k === 'SQ') ? 'straight' : undefined); }
 function formatTheoryDetails(info) {
   const mm = value => value === null || value === undefined ? '未提供' : `${value.toFixed(2)}mm`;
   return `名义壁厚 ${mm(info.nominalWall)} · 直管理论厚度 ${mm(info.straight)} · 弯管外侧理论厚度 ${mm(info.bend)} · 最终采用 ${info.pipeType === 'straight' ? '直管' : info.pipeType === 'bend' ? '弯管外侧' : '管型未指定'} ${mm(info.threshold)}。${info.reason || info.source}`;
