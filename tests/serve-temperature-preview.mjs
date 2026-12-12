@@ -43,6 +43,7 @@ const server = createServer(async (req, res) => {
       else if (/^\/api\/temperature\/records\/[^/]+$/.test(pathname)) { file = 'records/[id].js'; params.id = pathname.split('/')[4]; }
       else if (pathname === '/api/temperature/summary') file = 'summary.js';
       else if (pathname === '/api/temperature/history') file = 'history.js';
+      else if (pathname === '/api/temperature/sync-iplat') file = 'sync-iplat.js';
       if (!file) response = json({ error: 'Not found in isolated preview' }, 404);
       else {
         const api = await moduleAt('functions/api/temperature/' + file);

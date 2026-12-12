@@ -5594,7 +5594,7 @@ ${composite.report}` };
   const composite = buildCompositeAIReport(trendData, compositeSignals);
   return { ...trendData, compositeRisk: composite.compositeRisk, compositeScore: composite.score, compositeSignals, composite, report: `${formatTheoryDetails(thresholdInfo)}\n更换判定：${replacementWarning.label}；实测 ${last.val}mm，裕量 ${replacementWarning.margin.toFixed(2)}mm，提前预警裕量≤0.20mm。\n${trendReport}\n\n${composite.report}` };
 }function buildTrendAnalysisPrompt(data) {
-  return `炉管综合寿命风险大模型深度分析。\n\n分析对象：${data.target}\n\n测厚历史：\n${data.history.map(p => `- ${p.dateStr}: ${p.val}mm (${p.source || '记录'})`).join('\n')}\n\n趋势预测结果：\n- 当前壁厚：${data.current}mm\n- 保守年化减薄速率：${data.rate}\n- 对应规格理论厚度预警值：${data.threshold === null ? '未匹配，不可可靠预测' : data.threshold + 'mm'}\n- ${formatTheoryDetails(data.thresholdInfo)}\n- 更换预警：${data.replacementWarning.label}\n- 阈值来源：${data.thresholdInfo?.source || '未匹配'}\n- 最可能触阈年份（P50）：${data.p50ThresholdYear}\n- 偏乐观估计触阈年份：${data.thresholdYear}（留有余量的估算，不代表概率保证）\n- 偏乐观触阈估算小时：${data.rulText}h\n- 趋势评级：${data.status}\n- 本地综合风险：${data.compositeRisk || data.status}\n- 数据置信度：${data.conf}%\n\n硬度历史：\n${data.composite?.hardnessText || '暂无硬度历史'}\n硬度预测：${data.compositeSignals?.hardnessForecast ? `${data.compositeSignals.hardnessForecast.direction}，1年 ${data.compositeSignals.hardnessForecast.oneYear}HB，3年 ${data.compositeSignals.hardnessForecast.threeYear}HB，置信度 ${data.compositeSignals.hardnessForecast.confidence}%` : '数据不足，不能可靠预测'}\n\n金相组织/材料劣化证据：\n${data.composite?.metallographyText || '暂无金相组织记录'}\n\n无损检测、割管取样和检修结论：\n${data.composite?.inspectionText || '暂无无损/割管/检修结论'}\n\n关联区域温度与超温辅助证据（手工登记，非实时监控）：\n${data.thermalText || '尚未读取共享温度证据；不得假定正常或0超温。'}\n约束：温度证据仅供解释和复核优先级参考；不得凭集箱壁温、区域温度或累计超温时长生成寿命折减系数，不得改写本地减薄速率、触阈寿命和更换判定。\n\n请调用大模型专家能力，在不编造现场数据的前提下，综合减薄趋势、当前厚度、硬度变化、金相组织、裂纹/蠕变/脱碳/球化等证据，输出该炉管综合风险等级、主要失效机理、相邻管排排查范围、复测项目、检修优先级和需要补充的数据。`;
+  return `炉管综合寿命风险大模型深度分析。\n\n分析对象：${data.target}\n\n测厚历史：\n${data.history.map(p => `- ${p.dateStr}: ${p.val}mm (${p.source || '记录'})`).join('\n')}\n\n趋势预测结果：\n- 当前壁厚：${data.current}mm\n- 保守年化减薄速率：${data.rate}\n- 对应规格理论厚度预警值：${data.threshold === null ? '未匹配，不可可靠预测' : data.threshold + 'mm'}\n- ${formatTheoryDetails(data.thresholdInfo)}\n- 更换预警：${data.replacementWarning.label}\n- 阈值来源：${data.thresholdInfo?.source || '未匹配'}\n- 最可能触阈年份（P50）：${data.p50ThresholdYear}\n- 偏乐观估计触阈年份：${data.thresholdYear}（留有余量的估算，不代表概率保证）\n- 偏乐观触阈估算小时：${data.rulText}h\n- 趋势评级：${data.status}\n- 本地综合风险：${data.compositeRisk || data.status}\n- 数据置信度：${data.conf}%\n\n硬度历史：\n${data.composite?.hardnessText || '暂无硬度历史'}\n硬度预测：${data.compositeSignals?.hardnessForecast ? `${data.compositeSignals.hardnessForecast.direction}，1年 ${data.compositeSignals.hardnessForecast.oneYear}HB，3年 ${data.compositeSignals.hardnessForecast.threeYear}HB，置信度 ${data.compositeSignals.hardnessForecast.confidence}%` : '数据不足，不能可靠预测'}\n\n金相组织/材料劣化证据：\n${data.composite?.metallographyText || '暂无金相组织记录'}\n\n无损检测、割管取样和检修结论：\n${data.composite?.inspectionText || '暂无无损/割管/检修结论'}\n\n关联区域温度与超温辅助证据及本地双轨寿命修正：\n${data.thermalText || '尚未读取共享温度证据；不得假定正常或0超温。'}\n约束：模型不得凭集箱壁温、区域温度或累计超温时长生成寿命折减系数，不得擅自篡改本地几何基线数值；若上方已给出本地计算的超温热暴露修正双轨预测结果，请直接引用本地几何基线与超温修正双轨数据对照研判。\n\n请调用大模型专家能力，在不编造现场数据的前提下，综合几何减薄基线、超温修正双轨预测、当前厚度、硬度变化、金相组织、裂纹/蠕变/脱碳/球化等证据，输出该炉管综合风险等级、主要失效机理、相邻管排排查范围、复测项目、检修优先级和需要补充的数据。`;
 }
 async function runDeepAIAnalysisFromTrend(data) {
   const promptBox = document.getElementById('llm-prompt');
@@ -5677,7 +5677,10 @@ async function runAIAnalysis(explicitTarget, pipeType) {
   document.getElementById('ai-pipe-type').value = data.thresholdInfo.pipeType || '';
   renderAIResults(data);
   scrollToAIResults();
-  // 温度证据单独异步追加，不回写预测速率、寿命和风险分值。
+  // 确保超温懒加载组就绪（含预置基线与修正算法），并异步挂载双轨修正结果，不回写原基线字段。
+  if(!window.BTTemperatureEvidence && window.BTLazy?.ensure) {
+    try { await window.BTLazy.ensure('overtemperature'); } catch (_) {}
+  }
   if(window.BTTemperatureEvidence) await window.BTTemperatureEvidence.attachAnalysis(data, { force: true });
   if(window.__activeTubeAnalysis !== data) return data;
   const report = document.getElementById('ai-llm-report');
@@ -5761,10 +5764,67 @@ function renderHardnessChart(data) {
   }
   renderAIChart(data);
   renderHardnessChart(data);
+  renderThermalLifeCorrection(data, { chartAlreadyRendered: true });
   const thermalBox = document.getElementById('ai-thermal-evidence');
   if(thermalBox) thermalBox.innerHTML = window.BTTemperatureEvidence?.profileHTML(data.target) || '';
   document.getElementById('ai-report-text').textContent = data.report || '不可可靠预测';
 }
+function renderThermalLifeCorrection(data, options = {}) {
+  const host = document.getElementById('ai-thermal-correction');
+  if(!host) return;
+  const corr = data?.thermalCorrection;
+  if(!corr) {
+    host.className = 'thermal-dual-panel is-baseline';
+    host.innerHTML = '';
+    return;
+  }
+  if(!corr.applicable) {
+    host.className = 'thermal-dual-panel is-baseline';
+    host.innerHTML = `<div class="thermal-dual-head"><h4>超温热暴露寿命预测修正（双轨对照） <span class="thermal-dual-badge">维持几何基线</span></h4></div><p class="thermal-dual-sub">${escapeHTML(corr.reason || '暂无确认关联的壁温测点，维持上方几何测厚基线。')}</p>`;
+    return;
+  }
+  host.className = corr.hasOvertemp ? 'thermal-dual-panel' : 'thermal-dual-panel is-baseline';
+  const badgeText = corr.hasOvertemp ? `加速修正 ×${corr.factor.toFixed(3)}（+${corr.deltaPct.toFixed(1)}%）` : '×1.000 · 维持几何基线';
+  const twoYearAdj = corr.adjustedTwoYear ? formatTwoYearText(corr.adjustedTwoYear) : '--';
+  const twoYearBase = data.twoYear ? formatTwoYearText(data.twoYear) : '--';
+  const rulAdjText = corr.forecastAvailable ? (corr.priorBased ? `触阈年 ${corr.adjustedThresholdYear}` : `${corr.adjustedRulText} h（触阈 ${corr.adjustedThresholdYear}）`) : '待补充测厚数据';
+  const rulBaseText = corr.forecastAvailable ? (corr.priorBased ? `基线 ${data.thresholdYear}` : `基线 ${data.rulText} h（触阈 ${data.thresholdYear}）`) : '基线不可可靠预测';
+  const rateAdjText = corr.forecastAvailable ? corr.adjustedRateText : `速率系数 ×${corr.factor.toFixed(3)}`;
+  const rateBaseText = `基线 ${data.rate || '--'}`;
+  const riskAdjText = corr.forecastAvailable ? (corr.adjustedCompositeRisk || corr.adjustedStatus || data.compositeRisk || data.status) : (data.compositeRisk || data.status || '--');
+  const riskBaseText = `基线 ${data.compositeRisk || data.status || '--'}`;
+  const pointBrief = (corr.points || []).filter(p => p.durationMs > 0).slice(0, 3).map(p => `${p.tag}（${(p.durationMs / 3600000).toFixed(2)}h${p.isDirect ? '·直测' : '·就近'}）`).join('、');
+  host.innerHTML = `
+    <div class="thermal-dual-head">
+      <h4>超温热暴露寿命预测修正（基线 vs 超温修正双轨对照） <span class="thermal-dual-badge">${escapeHTML(badgeText)}</span></h4>
+      <span style="font-size:12px;color:var(--text-dim);">${escapeHTML(corr.couplingLabel || '')}${pointBrief ? ' · 超温源：' + escapeHTML(pointBrief) : ''}</span>
+    </div>
+    <p class="thermal-dual-sub">${escapeHTML(corr.reason)}</p>
+    <div class="thermal-dual-grid">
+      <div class="thermal-dual-item">
+        <div class="k">超温修正减薄速率</div>
+        <div class="v-adj">${escapeHTML(rateAdjText)}</div>
+        <div class="v-base">${escapeHTML(rateBaseText)}</div>
+      </div>
+      <div class="thermal-dual-item">
+        <div class="k">超温修正触阈寿命 / 年份</div>
+        <div class="v-adj">${escapeHTML(rulAdjText)}</div>
+        <div class="v-base">${escapeHTML(rulBaseText)}</div>
+      </div>
+      <div class="thermal-dual-item">
+        <div class="k">超温修正两年后壁厚</div>
+        <div class="v-adj" style="font-size:13.5px;">${escapeHTML(twoYearAdj)}</div>
+        <div class="v-base">${escapeHTML('基线 ' + twoYearBase)}</div>
+      </div>
+      <div class="thermal-dual-item">
+        <div class="k">超温修正综合风险</div>
+        <div class="v-adj" style="color:${riskAdjText === '正常' ? 'var(--ok)' : riskAdjText === '关注' ? 'var(--warn)' : 'var(--danger)'}">${escapeHTML(riskAdjText)}</div>
+        <div class="v-base">${escapeHTML(riskBaseText)}</div>
+      </div>
+    </div>`;
+  if(!options.chartAlreadyRendered) renderAIChart(data);
+}
+window.renderThermalLifeCorrection = renderThermalLifeCorrection;
 function renderThicknessHistoryOnly(data) {
   const svg = document.getElementById('aiChart'), points = data.history;
   const minYear = points[0].year, span = Math.max(1, points[points.length-1].year - minYear);
@@ -5782,14 +5842,17 @@ function renderAIChart(data) {
   const chartW = width - padding.left - padding.right, chartH = height - padding.top - padding.bottom;
   const allPoints = [...data.history, ...data.prediction];
   const minYear = Math.floor(Math.min(...allPoints.map(p => p.year)));
+  const tCorr = data.thermalCorrection && data.thermalCorrection.hasOvertemp && Array.isArray(data.thermalCorrection.adjustedPrediction) && data.thermalCorrection.adjustedPrediction.length ? data.thermalCorrection : null;
   const numericP50 = parseFloat(data.p50ThresholdYear);
   const numericP90 = parseFloat(data.thresholdYear);
-  const markerYears = [numericP50, numericP90].filter(y => Number.isFinite(y) && y <= data.history[data.history.length-1].year + 12);
+  const numericThermalYear = tCorr ? parseFloat(tCorr.adjustedThresholdYear) : NaN;
+  const markerYears = [numericP50, numericP90, numericThermalYear].filter(y => Number.isFinite(y) && y <= data.history[data.history.length-1].year + 12);
   const maxYear = Math.ceil(Math.max(...allPoints.map(p => p.year), ...markerYears));
   const allVals = [
     data.threshold,
     ...data.history.map(p => p.val),
-    ...data.prediction.flatMap(p => [p.val, p.low, p.high, p.baseline, p.accelerated].filter(Number.isFinite))
+    ...data.prediction.flatMap(p => [p.val, p.low, p.high, p.baseline, p.accelerated].filter(Number.isFinite)),
+    ...(tCorr ? tCorr.adjustedPrediction.flatMap(p => [p.val, p.baseline, p.accelerated].filter(Number.isFinite)) : [])
   ];
   const minVal = Math.max(0, Math.min(...allVals) - 0.4);
   const maxVal = Math.max(...allVals) + 0.4;
@@ -5834,6 +5897,14 @@ function renderAIChart(data) {
     const points = data.prediction.filter(point => Number.isFinite(point[key]));
     if(points.length) svg.innerHTML += `<path d="M ${xScale(lastHist.year)} ${yScale(lastHist.val)} ${points.map(point => `L ${xScale(point.year)} ${yScale(point[key])}`).join(' ')}" fill="none" stroke="${color}" stroke-width="2" stroke-dasharray="4 5"><title>${label}</title></path>`;
   }
+  if(tCorr) {
+    const tPts = tCorr.adjustedPrediction.filter(pt => Number.isFinite(pt.val));
+    if(tPts.length) {
+      const tPath = `M ${xScale(lastHist.year)} ${yScale(lastHist.val)} ` + tPts.map(pt => `L ${xScale(pt.year)} ${yScale(pt.val)}`).join(' ');
+      svg.innerHTML += `<path d="${tPath}" fill="none" stroke="#e879f9" stroke-width="3" stroke-dasharray="7 4" filter="url(#aiGlow)"><title>超温修正预测轨（×${tCorr.factor.toFixed(3)}）</title></path>`;
+      tPts.forEach(pt => svg.innerHTML += `<circle cx="${xScale(pt.year)}" cy="${yScale(pt.val)}" r="3.8" fill="#e879f9"><title>${pt.year} 超温修正预测 ${pt.val}mm（×${tCorr.factor.toFixed(3)}）</title></circle>`);
+    }
+  }
   const currentX = xScale(lastHist.year), currentY = yScale(lastHist.val);
   if(['replace','replace-soon'].includes(data.replacementWarning?.level)) svg.innerHTML += `<circle cx="${currentX}" cy="${currentY}" r="10" fill="none" stroke="var(--chart-red)" stroke-width="3"><title>${escapeHTML(data.replacementWarning.label)}</title></circle>`;
   svg.innerHTML += `<line x1="${currentX}" y1="${currentY}" x2="${currentX + 54}" y2="${currentY - 34}" stroke="var(--chart-accent)" stroke-opacity="0.48" /><rect x="${currentX + 56}" y="${currentY - 52}" width="126" height="34" rx="5" fill="var(--chart-tip-bg)" stroke="var(--chart-tip-stroke)" /><text x="${currentX + 66}" y="${currentY - 31}" fill="var(--chart-title)" font-size="11">当前 ${lastHist.val.toFixed(2)}mm</text>`;
@@ -5841,25 +5912,32 @@ function renderAIChart(data) {
     const x = xScale(numericP50);
     svg.innerHTML += `<line x1="${x}" y1="${padding.top}" x2="${x}" y2="${plotBottom}" stroke="var(--chart-green)" stroke-opacity="0.38" stroke-width="1.5" stroke-dasharray="4,5" /><text x="${x+6}" y="${padding.top+16}" fill="var(--chart-green)" font-size="11">最可能 ${data.p50ThresholdYear}</text>`;
   }
+  if(tCorr && Number.isFinite(numericThermalYear) && numericThermalYear <= maxYear) {
+    const tx = xScale(numericThermalYear);
+    svg.innerHTML += `<line x1="${tx}" y1="${padding.top}" x2="${tx}" y2="${plotBottom}" stroke="#e879f9" stroke-opacity="0.82" stroke-width="2" stroke-dasharray="6,4" /><text x="${Math.max(padding.left + 6, Math.min(tx + 6, plotRight - 135))}" y="${padding.top + 32}" fill="#e879f9" font-size="11" font-weight="700">超温修正触阈 ${tCorr.adjustedThresholdYear}</text>`;
+  }
   if(Number.isFinite(numericP90) && numericP90 <= maxYear) {
     const x = xScale(numericP90);
     svg.innerHTML += `<line x1="${x}" y1="${padding.top}" x2="${x}" y2="${plotBottom}" stroke="var(--chart-orange)" stroke-opacity="0.68" stroke-width="2" stroke-dasharray="7,5" /><rect x="${Math.min(x + 8, plotRight - 150)}" y="${plotBottom - 36}" width="142" height="26" rx="5" fill="var(--chart-accent-soft)" stroke="var(--chart-orange)" stroke-opacity="0.48" /><text x="${Math.min(x + 16, plotRight - 142)}" y="${plotBottom - 18}" fill="var(--chart-orange)" font-size="11" font-weight="700">偏乐观触阈估算 ${data.thresholdYear}</text>`;
   }
   const panelX = plotRight + 22;
-  svg.innerHTML += `<rect x="${panelX}" y="${padding.top}" width="184" height="204" rx="8" fill="url(#panelFill)" stroke="var(--chart-panel-stroke)" />`;
-  svg.innerHTML += `<text x="${panelX + 14}" y="${padding.top + 26}" fill="var(--chart-title)" font-size="13" font-weight="700">预测模型参数</text>`;
   const panelRows = [
     ['方法', 'Theil-Sen + MAD'],
     ['风险评级', data.status],
     ['减薄速率', data.rate],
+    ...(tCorr ? [['超温修正', `×${tCorr.factor.toFixed(3)} (+${tCorr.deltaPct.toFixed(1)}%)`], ['修正速率', tCorr.adjustedRateText], ['修正触阈年', tCorr.adjustedThresholdYear]] : []),
     ['预警阈值', `${data.threshold.toFixed(2)} mm`],
     ['最可能触阈年', data.p50ThresholdYear],
     ['偏乐观触阈年', data.thresholdYear],
     ['置信度', `${data.conf}%`]
   ];
+  const panelH = Math.max(204, 62 + panelRows.length * 19);
+  svg.innerHTML += `<rect x="${panelX}" y="${padding.top}" width="184" height="${panelH}" rx="8" fill="url(#panelFill)" stroke="var(--chart-panel-stroke)" />`;
+  svg.innerHTML += `<text x="${panelX + 14}" y="${padding.top + 26}" fill="var(--chart-title)" font-size="13" font-weight="700">预测模型参数</text>`;
   panelRows.forEach((row, index) => {
-    const y = padding.top + 52 + index * 20;
-    svg.innerHTML += `<text x="${panelX + 14}" y="${y}" fill="var(--chart-label)" font-size="10">${row[0]}</text><text x="${panelX + 92}" y="${y}" fill="var(--chart-title)" font-size="10" font-weight="700">${escapeHTML(row[1])}</text>`;
+    const y = padding.top + 50 + index * 19;
+    const isThermalRow = row[0].includes('修正');
+    svg.innerHTML += `<text x="${panelX + 14}" y="${y}" fill="${isThermalRow ? '#e879f9' : 'var(--chart-label)'}" font-size="10">${row[0]}</text><text x="${panelX + 86}" y="${y}" fill="${isThermalRow ? '#f0abfc' : 'var(--chart-title)'}" font-size="10" font-weight="700">${escapeHTML(row[1])}</text>`;
   });
   const hoverPoints = [
     ...data.history.map(p => ({ year: p.year, val: p.val, label: `${p.dateStr} · 实测 ${p.val}mm` })),

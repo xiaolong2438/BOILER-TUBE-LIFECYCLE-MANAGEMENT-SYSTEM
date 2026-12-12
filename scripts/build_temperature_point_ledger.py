@@ -35,7 +35,7 @@ FAMILIES = [
     {"key": "HAH61", "name": "全大屏过热器出口壁温", "count": 12, "limit": 498,
      "type": "tube_wall", "type_label": "管壁温度", "system": "DPGRQ",
      "surface": "全大屏过热器", "equipment": "出口管壁"},
-    {"key": "HAH70", "name": "后屏过热器管壁温度", "count": 12, "limit": 498,
+    {"key": "HAH70", "name": "后屏过热器管壁温度", "count": 12, "limit": 554,
      "type": "tube_wall", "type_label": "管壁温度", "system": "PSGRQ",
      "surface": "后屏过热器", "equipment": "管壁"},
     {"key": "HAH80", "name": "高温过热器出口集箱管壁温度", "count": 16, "limit": 568,
@@ -50,7 +50,7 @@ FAMILIES = [
     {"key": "LBA10", "name": "过热蒸汽温度", "count": 3, "limit": 546,
      "type": "steam", "type_label": "蒸汽温度", "system": "",
      "surface": "主蒸汽", "equipment": "过热蒸汽管道"},
-    {"key": "HAJ03", "name": "再热蒸汽温度", "count": 3, "limit": 551,
+    {"key": "HAJ16", "name": "高温再热蒸汽温度", "count": 3, "limit": 551,
      "type": "steam", "type_label": "蒸汽温度", "system": "",
      "surface": "再热蒸汽", "equipment": "再热蒸汽管道"},
 ]

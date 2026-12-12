@@ -584,16 +584,279 @@
       // 未来/已迁走且无有效 active 证据的旧映射，不伪装成当前关联。
       if (!currentlyMapped && !hasHistoricalEvidence) return;
       allRecords = allRecords.concat(matchingRecords);
-      associations.push({ point:point, configs:mapped, summary:summarize(matchingRecords, configs, currentOptions), areaSummary:summarize(matchingRecords, configs, options) });
+      var ptBands = bandSummary(matchingRecords, configs, currentOptions);
+      var isDirect = !!(normalized && normalized.parts && Number.isSafeInteger(point.directPos) && point.directPos === normalized.parts.posNum);
+      associations.push({ point:point, configs:mapped, isDirect:isDirect, bands:ptBands.bands, summary:summarize(matchingRecords, configs, currentOptions), areaSummary:summarize(matchingRecords, configs, options) });
     });
     var summary = summarize(allRecords, configs, currentOptions);
-    var out = { status:!associations.length ? 'unmapped' : summary.recordCount ? 'available' : 'no-records', points:associations, summary:summary, areaSummary:summarize(allRecords, configs, options), installedAt:installedAt, code:normalized ? normalized.code : null };
+    var bandsOut = bandSummary(allRecords, configs, currentOptions);
+    var areaBandsOut = bandSummary(allRecords, configs, options);
+    var out = { status:!associations.length ? 'unmapped' : summary.recordCount ? 'available' : 'no-records', points:associations, summary:summary, areaSummary:summarize(allRecords, configs, options), bandSummary:bandsOut, areaBandSummary:areaBandsOut, tubePosNum:normalized && normalized.parts ? normalized.parts.posNum : null, installedAt:installedAt, code:normalized ? normalized.code : null };
     if (!normalized) errors.push('管段编码无效或未在已确认矩阵范围内');
     if (errors.length) out.errors = errors;
     return out;
   }
 
-  var api = { MATRIX:MATRIX, BAND_POLICY:BAND_POLICY, parseTime:parseTime, formatTime:formatTime, toInputTime:toInputTime, pointIdentity:pointIdentity, validateRegion:validateRegion, expandRegion:expandRegion, matchesRegion:matchesRegion, validateConfig:validateConfig, resolveConfig:resolveConfig, validateRecord:validateRecord, mergeIntervals:mergeIntervals, summarize:summarize, bandSummary:bandSummary, lifetimeSummary:lifetimeSummary, summarizeTube:summarizeTube, getConfigEffectiveTo:getConfigEffectiveTo };
+  /* 超温热暴露对炉管寿命预测的修正系数与双轨预测纯函数。
+   * 保留原几何测厚基线不变，输出可解释、单调有界（1.000～1.650）的热劣化加速修正结果。 */
+  var THERMAL_BAND_WEIGHTS = freeze([1.0, 1.8, 3.2, 5.5]);
+  var MAX_THERMAL_DELTA = 0.65;
+  function measurementEta(type) {
+    if (type === 'tube_wall') return 1.0;
+    if (type === 'header_wall') return 0.9;
+    return 0;
+  }
+  function roundTo(val, digits) {
+    var p = Math.pow(10, digits || 3);
+    return Math.round(val * p) / p;
+  }
+  function extractBandHours(bands, fallbackDurationMs, fallbackExcessC) {
+    var hours = [0, 0, 0, 0];
+    if (Array.isArray(bands) && bands.length) {
+      for (var i = 0; i < Math.min(4, bands.length); i += 1) {
+        var ms = object(bands[i]) ? bands[i].ms : bands[i];
+        if (finite(ms) && ms > 0) hours[i] = ms / 3600000;
+      }
+      var sum = hours[0] + hours[1] + hours[2] + hours[3];
+      if (sum > 0 || !finite(fallbackDurationMs) || fallbackDurationMs <= 0) return hours;
+    }
+    if (finite(fallbackDurationMs) && fallbackDurationMs > 0) {
+      var idx = bandIndex(finite(fallbackExcessC) ? fallbackExcessC : 0, BAND_POLICY.edgesC);
+      hours[idx < 0 ? 0 : Math.min(3, idx)] = fallbackDurationMs / 3600000;
+    }
+    return hours;
+  }
+  function pointThermalFactor(point, bandsInput, summaryInput, options) {
+    options = object(options) ? options : {};
+    var mType = point && point.measurementType ? point.measurementType : 'other';
+    var eta = measurementEta(mType);
+    var direct = options.direct !== undefined ? !!options.direct : true;
+    var sharedPanel = !!(point && point.system === 'DPGRQ' && point.directPos == null);
+    var kappa = direct ? (sharedPanel ? 0.92 : 1.0) : 0.85;
+    var durMs = summaryInput && finite(summaryInput.durationMs) ? summaryInput.durationMs : 0;
+    var maxExcess = summaryInput && finite(summaryInput.maxExcessC) ? summaryInput.maxExcessC : 0;
+    var bands = Array.isArray(bandsInput) ? bandsInput : (bandsInput && Array.isArray(bandsInput.bands) ? bandsInput.bands : null);
+    if (!durMs && bands) durMs = bands.reduce(function (acc, b) { return acc + (object(b) && finite(b.ms) ? b.ms : 0); }, 0);
+    var bandHours = extractBandHours(bands, durMs, maxExcess);
+    var rawHours = durMs / 3600000;
+    var eqHours = 0;
+    for (var i = 0; i < 4; i += 1) eqHours += THERMAL_BAND_WEIGHTS[i] * bandHours[i];
+    if (eta <= 0 || eqHours <= 0 || rawHours <= 0) {
+      return { factor:1, deltaPct:0, rawHours:roundTo(rawHours, 4), equivalentHours:roundTo(eqHours, 4), bandHours:bandHours, maxExcessC:maxExcess, eta:eta, kappa:kappa, direct:direct };
+    }
+    var excessTerm = 0.008 * Math.max(0, maxExcess - 5);
+    var delta = Math.min(MAX_THERMAL_DELTA, eta * kappa * (0.06 * Math.log(1 + eqHours) + excessTerm));
+    var factor = roundTo(1 + delta, 4);
+    return { factor:factor, deltaPct:roundTo((factor - 1) * 100, 2), rawHours:roundTo(rawHours, 4), equivalentHours:roundTo(eqHours, 4), bandHours:bandHours, maxExcessC:maxExcess, eta:eta, kappa:kappa, direct:direct };
+  }
+  function crossYearAt(lastYear, lastVal, threshold, rate) {
+    if (!finite(lastYear) || !finite(lastVal) || !finite(threshold) || !finite(rate) || rate <= 0) return Infinity;
+    if (lastVal <= threshold) return lastYear;
+    return lastYear + (lastVal - threshold) / rate;
+  }
+  function twoYearWithRates(currentVal, threshold, slowRate, fastRate, basis) {
+    if (!finite(currentVal)) return null;
+    var high = currentVal - slowRate * 2;
+    var low = currentVal - fastRate * 2;
+    var thresh = finite(threshold) && threshold > 0 ? threshold : null;
+    return {
+      basis: basis,
+      wallHigh: high,
+      wallLow: low,
+      wallMid: (high + low) / 2,
+      margin: thresh !== null ? low - thresh : null,
+      touchesThreshold: thresh !== null ? low <= thresh : null,
+      certainlyBelow: thresh !== null ? high <= thresh : null
+    };
+  }
+  function computeThermalCorrection(evidenceInput, baseTrend) {
+    var ev = evidenceInput && evidenceInput.evidence ? evidenceInput.evidence : evidenceInput;
+    var evStatus = (evidenceInput && evidenceInput.status) || (ev && ev.status) || 'unavailable';
+    if (!ev || evStatus === 'error' || evStatus === 'unavailable') {
+      return { applicable:false, hasOvertemp:false, status:'unavailable', factor:1, deltaPct:0, reason:(evidenceInput && evidenceInput.message) || '温度证据尚未就绪，暂维持几何测厚基线' };
+    }
+    if (evStatus === 'unmapped' || !Array.isArray(ev.points) || !ev.points.length) {
+      return { applicable:false, hasOvertemp:false, status:'unmapped', factor:1, deltaPct:0, reason:'该管段暂无确认关联的壁温测点，维持几何测厚基线' };
+    }
+    var installedAt = ev.installedAt !== undefined ? ev.installedAt : (evidenceInput && evidenceInput.installedAt !== undefined ? evidenceInput.installedAt : null);
+    var activeSummary = ev.summary || emptySummary();
+    var areaSummary = ev.areaSummary || activeSummary;
+    var activeBands = ev.bandSummary && Array.isArray(ev.bandSummary.bands) ? ev.bandSummary.bands : null;
+    var tubePosNum = finite(ev.tubePosNum) ? ev.tubePosNum : null;
+    if (tubePosNum === null && ev.code) {
+      var parsed = canonicalParts(ev.code);
+      if (parsed && parsed.parts) tubePosNum = parsed.parts.posNum;
+    }
+
+    var bestEta = 0, anyDirect = false, anyShared = false, activePoints = [];
+    ev.points.forEach(function (entry) {
+      var pt = entry && entry.point;
+      if (!pt) return;
+      var e = measurementEta(pt.measurementType);
+      var ptSum = entry.summary || emptySummary();
+      var isDirect = entry.isDirect === true || (tubePosNum !== null && Number.isSafeInteger(pt.directPos) && pt.directPos === tubePosNum);
+      var isShared = pt.system === 'DPGRQ' && pt.directPos == null;
+      if (ptSum.durationMs > 0 && e > 0) {
+        if (e > bestEta) bestEta = e;
+        if (isDirect) anyDirect = true;
+        if (isShared) anyShared = true;
+      } else if (bestEta === 0 && e > 0) {
+        bestEta = e;
+        if (isDirect) anyDirect = true;
+        if (isShared) anyShared = true;
+      }
+      activePoints.push({
+        id: pt.id, unit: pt.unit, tag: pt.tag, name: pt.name, panel: pt.panel || '',
+        measurementType: pt.measurementType, isDirect: isDirect,
+        durationMs: ptSum.durationMs || 0, areaDurationMs: (entry.areaSummary && entry.areaSummary.durationMs) || 0,
+        mergedCount: ptSum.mergedCount || 0, peakC: ptSum.peakC, maxExcessC: ptSum.maxExcessC
+      });
+    });
+
+    var durMs = activeSummary.durationMs || 0;
+    var maxExcess = finite(activeSummary.maxExcessC) ? activeSummary.maxExcessC : 0;
+    var bandHours = extractBandHours(activeBands, durMs, maxExcess);
+    var rawHours = durMs / 3600000;
+    var eqHours = 0;
+    for (var b = 0; b < 4; b += 1) eqHours += THERMAL_BAND_WEIGHTS[b] * bandHours[b];
+    var kappa = anyDirect ? 1.0 : (anyShared ? 0.92 : 0.85);
+    var couplingLabel = anyDirect ? '本排直测' : (anyShared ? '全大屏出口区域壁温' : '邻近排就近代表');
+    var hasOvertemp = bestEta > 0 && durMs > 0 && eqHours > 0;
+    var delta = hasOvertemp ? Math.min(MAX_THERMAL_DELTA, bestEta * kappa * (0.06 * Math.log(1 + eqHours) + 0.008 * Math.max(0, maxExcess - 5))) : 0;
+    var factor = roundTo(1 + delta, 4);
+    var deltaPct = roundTo((factor - 1) * 100, 2);
+    var scopeText = installedAt !== null
+      ? '按最近换管日 ' + formatTime(installedAt) + ' 之后服役期累计'
+      : '按已采集历史累计';
+
+    var out = {
+      applicable: bestEta > 0,
+      hasOvertemp: hasOvertemp,
+      status: !bestEta ? 'non-wall-point' : (hasOvertemp ? 'adjusted' : 'baseline'),
+      factor: factor,
+      deltaPct: deltaPct,
+      eta: bestEta,
+      kappa: kappa,
+      couplingLabel: couplingLabel,
+      scopeText: scopeText,
+      rawHours: roundTo(rawHours, 4),
+      areaHours: roundTo((areaSummary.durationMs || 0) / 3600000, 4),
+      equivalentHours: roundTo(eqHours, 4),
+      bandHours: bandHours.map(function (h) { return roundTo(h, 4); }),
+      mergedCount: activeSummary.mergedCount || 0,
+      peakC: activeSummary.peakC,
+      maxExcessC: activeSummary.maxExcessC,
+      points: activePoints,
+      reason: !bestEta ? '关联测点为蒸汽/烟温辅助点，不放大单管壁厚减薄速率'
+        : hasOvertemp ? (scopeText + '超温 ' + roundTo(rawHours, 3) + ' h（等效热暴露 ' + roundTo(eqHours, 3) + ' h，最大超限 ' + roundTo(maxExcess, 2) + ' ℃，' + couplingLabel + '），减薄速率修正系数 ×' + factor.toFixed(3) + '（+' + deltaPct.toFixed(1) + '%）')
+        : (scopeText + '关联壁温测点无越限时长记录，修正系数 ×1.000（维持几何测厚基线）')
+    };
+
+    if (!object(baseTrend) || !Array.isArray(baseTrend.history) || !baseTrend.history.length || !finite(baseTrend.threshold)) {
+      out.forecastAvailable = false;
+      return out;
+    }
+
+    var history = baseTrend.history;
+    var last = history[history.length - 1];
+    var threshold = baseTrend.threshold;
+
+    /* 分支 A：单测点行业先验模式 */
+    if (baseTrend.priorBased) {
+      var rateMatch = /(\d+(?:\.\d+)?)~(\d+(?:\.\d+)?)/.exec(String(baseTrend.rate || ''));
+      var baseSlow = rateMatch ? Number(rateMatch[1]) : (finite(baseTrend.rateValue) ? baseTrend.rateValue * 0.6 : 0.05);
+      var baseFast = rateMatch ? Number(rateMatch[2]) : (finite(baseTrend.rateValue) ? baseTrend.rateValue * 1.4 : 0.15);
+      var adjSlow = baseSlow * factor, adjFast = baseFast * factor, adjMid = (adjSlow + adjFast) / 2;
+      var slowY = crossYearAt(last.year, last.val, threshold, adjSlow);
+      var fastY = crossYearAt(last.year, last.val, threshold, adjFast);
+      var midY = crossYearAt(last.year, last.val, threshold, adjMid);
+      var predPrior = (Array.isArray(baseTrend.prediction) ? baseTrend.prediction : []).map(function (pt) {
+        var dt = pt.year - last.year;
+        var p50 = last.val - adjMid * dt;
+        var band = Math.max(0.03, (adjFast - adjSlow) * dt / 2);
+        return { year:pt.year, val:roundTo(Math.max(0, p50), 2), low:roundTo(Math.max(0, p50 - band), 2), high:roundTo(Math.max(0, p50 + band), 2) };
+      });
+      out.forecastAvailable = true;
+      out.priorBased = true;
+      out.adjustedRateValue = roundTo(adjMid, 4);
+      out.adjustedRateText = adjSlow.toFixed(2) + '~' + adjFast.toFixed(2) + ' mm/y（超温修正先验）';
+      out.adjustedThresholdYear = finite(slowY) && finite(fastY) ? fastY.toFixed(0) + '~' + slowY.toFixed(0) + '（先验）' : '未触及（先验）';
+      out.adjustedP50Year = finite(midY) ? midY.toFixed(0) + '（先验）' : '未触及';
+      out.adjustedRulHours = null;
+      out.adjustedRulText = '先验区间';
+      out.adjustedTwoYear = twoYearWithRates(last.val, threshold, adjSlow, adjFast, 'prior');
+      out.adjustedStatus = baseTrend.status;
+      out.adjustedCompositeRisk = hasOvertemp && eqHours >= 2 && baseTrend.compositeRisk === '正常' ? '关注' : (baseTrend.compositeRisk || baseTrend.status);
+      out.adjustedPrediction = predPrior;
+      return out;
+    }
+
+    /* 分支 B：多测点实测趋势模式 */
+    if (!finite(baseTrend.rateValue)) {
+      out.forecastAvailable = false;
+      return out;
+    }
+    var baseCons = Math.max(0, baseTrend.rateValue);
+    var firstPred = Array.isArray(baseTrend.prediction) && baseTrend.prediction.length ? baseTrend.prediction[0] : null;
+    var firstDt = firstPred && finite(firstPred.year) && firstPred.year > last.year ? (firstPred.year - last.year) : 1;
+    var baseP50 = firstPred && finite(firstPred.val) ? Math.max(0, (last.val - firstPred.val) / firstDt) : baseCons;
+    var baseAcc = firstPred && finite(firstPred.accelerated) ? Math.max(0, (last.val - firstPred.accelerated) / firstDt) : Math.max(baseCons * 1.35, baseP50 * 1.2, 0.001);
+
+    // 即使历史两次测厚差为 0，若长期大幅度超温，仍按氧化微增下限保留最小修正速率提示
+    var thermalCreepFloor = hasOvertemp && eqHours >= 1 ? Math.min(0.03, 0.004 * Math.log(1 + eqHours) * bestEta * kappa) : 0;
+    var adjCons = Math.max(baseCons * factor, baseCons + thermalCreepFloor);
+    var adjP50 = Math.max(baseP50 * factor, baseP50 + thermalCreepFloor);
+    var adjAcc = Math.max(baseAcc * factor, adjCons * 1.35, adjP50 * 1.2, 0.001);
+
+    var adjConsYear = crossYearAt(last.year, last.val, threshold, adjCons);
+    var adjP50Year = crossYearAt(last.year, last.val, threshold, adjP50);
+    var adjAccYear = crossYearAt(last.year, last.val, threshold, adjAcc);
+    var yearsToThresh = finite(adjConsYear) ? Math.max(0, adjConsYear - last.year) : Infinity;
+    var reliable = !!baseTrend.reliable;
+    var adjRulHours = finite(yearsToThresh) ? Math.max(0, Math.round(yearsToThresh * 8000)) : 999999;
+    var repWarn = baseTrend.replacementWarning && ['replace', 'replace-soon'].includes(baseTrend.replacementWarning.level);
+    var adjStatus = repWarn ? baseTrend.replacementWarning.label : !reliable ? '数据不足' : yearsToThresh <= 1 ? '高危' : yearsToThresh <= 3 ? '预警' : yearsToThresh <= 6 ? '关注' : '正常';
+    var rankMap = { '正常':1, '关注':2, '预警':3, '高危':4, '立即更换预警':4, '接近理论厚度·提前更换预警':4 };
+    var riskAdd = (baseTrend.compositeSignals && finite(baseTrend.compositeSignals.riskAdditions) ? baseTrend.compositeSignals.riskAdditions : 0) + (hasOvertemp && (eqHours >= 5 || maxExcess >= 15) ? 1 : 0);
+    var adjScore = Math.min(4, (rankMap[adjStatus] || 2) + riskAdd);
+    var adjCompRisk = adjScore >= 4 ? '高危' : adjScore >= 3 ? '预警' : adjScore >= 2 ? '关注' : '正常';
+    if (baseTrend.compositeSignals && Array.isArray(baseTrend.compositeSignals.pendingFindings) && baseTrend.compositeSignals.pendingFindings.length && adjCompRisk === '正常') {
+      adjCompRisk = '待核实';
+    }
+
+    var predSeries = (Array.isArray(baseTrend.prediction) ? baseTrend.prediction : []).map(function (pt) {
+      var dt = pt.year - last.year;
+      var val = Math.max(0, last.val - adjP50 * dt);
+      var baseVal = Math.max(0, last.val - adjCons * dt);
+      var accVal = Math.max(0, last.val - adjAcc * dt);
+      return {
+        year: pt.year,
+        val: roundTo(val, 2),
+        baseline: roundTo(baseVal, 2),
+        accelerated: roundTo(accVal, 2)
+      };
+    });
+
+    out.forecastAvailable = true;
+    out.priorBased = false;
+    out.adjustedRateValue = roundTo(adjCons, 4);
+    out.adjustedRateText = adjCons.toFixed(3) + ' mm/y';
+    out.adjustedP50Rate = roundTo(adjP50, 4);
+    out.adjustedAcceleratedRate = roundTo(adjAcc, 4);
+    out.adjustedThresholdYear = reliable && finite(adjConsYear) ? adjConsYear.toFixed(1) : (finite(adjConsYear) ? adjConsYear.toFixed(1) + '（筛查）' : '未触及');
+    out.adjustedP50Year = finite(adjP50Year) ? adjP50Year.toFixed(1) : '未触及';
+    out.adjustedAcceleratedYear = finite(adjAccYear) ? adjAccYear.toFixed(1) : '未触及';
+    out.adjustedRulHours = reliable ? adjRulHours : null;
+    out.adjustedRulText = reliable ? (adjRulHours >= 999999 ? '>999,999' : adjRulHours.toLocaleString('zh-CN')) : '不可可靠预测';
+    out.rulDeltaHours = reliable && finite(baseTrend.rul) && baseTrend.rul < 999999 && adjRulHours < 999999 ? (adjRulHours - baseTrend.rul) : null;
+    out.adjustedTwoYear = twoYearWithRates(last.val, threshold, adjCons, adjAcc, 'measured');
+    out.adjustedStatus = adjStatus;
+    out.adjustedCompositeRisk = adjCompRisk;
+    out.adjustedPrediction = predSeries;
+    return out;
+  }
+
+  var api = { MATRIX:MATRIX, BAND_POLICY:BAND_POLICY, THERMAL_BAND_WEIGHTS:THERMAL_BAND_WEIGHTS, parseTime:parseTime, formatTime:formatTime, toInputTime:toInputTime, pointIdentity:pointIdentity, validateRegion:validateRegion, expandRegion:expandRegion, matchesRegion:matchesRegion, validateConfig:validateConfig, resolveConfig:resolveConfig, validateRecord:validateRecord, mergeIntervals:mergeIntervals, summarize:summarize, bandSummary:bandSummary, lifetimeSummary:lifetimeSummary, summarizeTube:summarizeTube, pointThermalFactor:pointThermalFactor, computeThermalCorrection:computeThermalCorrection, getConfigEffectiveTo:getConfigEffectiveTo };
   root.BTOvertemperatureCore = api;
   if (typeof globalThis !== 'undefined') globalThis.BTOvertemperatureCore = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

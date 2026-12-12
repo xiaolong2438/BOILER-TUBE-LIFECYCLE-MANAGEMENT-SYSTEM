@@ -31,7 +31,7 @@
   const REGION_KEYS = ['sys', 'comp', 'wall', 'spaces', 'posFrom', 'posTo', 'pos2From', 'pos2To', 'tubeFrom', 'tubeTo', 'dirs', 'parts', 'corners', 'layers', 'nozzles'];
   const NUM_KEYS = ['posFrom', 'posTo', 'pos2From', 'pos2To', 'tubeFrom', 'tubeTo'];
   const ARRAY_KEYS = ['spaces', 'dirs', 'parts', 'corners', 'layers', 'nozzles'];
-  const S = { root: null, tab: 'analysis', filters: { unit: '', sys: '', pointId: '', q: '', from: '', to: '' }, tubeCode: '', points: new Map(), configs: new Map(), records: new Map(), options: new Set(), optionCursor: null, optionsLoaded: false, optionTotal: null, summary: null, list: null, page: 0, cursor: '', stack: [], next: null, total: null, busy: false, saving: false, epoch: 0, serverTime: null, syncedAt: null, error: '', notice: '', draft: null, storedDraft: null, storageWarning: '', formErrors: [], conflict: null, preview: null, history: null, historyEpoch: 0, allPointsLoaded: false, import: null };
+  const S = { root: null, tab: 'analysis', filters: { unit: '', sys: '', pointId: '', q: '', from: '', to: '' }, tubeCode: '', points: new Map(), configs: new Map(), records: new Map(), options: new Set(), optionCursor: null, optionsLoaded: false, optionTotal: null, summary: null, list: null, page: 0, cursor: '', stack: [], next: null, total: null, busy: false, saving: false, epoch: 0, serverTime: null, syncedAt: null, error: '', notice: '', draft: null, storedDraft: null, storageWarning: '', formErrors: [], conflict: null, preview: null, history: null, historyEpoch: 0, allPointsLoaded: false, import: null, usingSeed: false, serverEmpty: false, syncingSeed: false, pointLedgerScope: 'overtemp' };
   let analysisView = 'overview';
   let timeline = null; // Snapshot backing the currently rendered lanes, detail and report.
   let timelineSelection = null;
@@ -41,6 +41,7 @@
   let optionsFlight = null;
   let importLoad = null;
   const core = () => window.BTOvertemperatureCore;
+  const seedApi = () => window.BTOvertemperatureSeed && typeof window.BTOvertemperatureSeed.getSnapshot === 'function' ? window.BTOvertemperatureSeed : null;
   const esc = value => String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
   const clone = value => JSON.parse(JSON.stringify(value));
   const finite = value => typeof value === 'number' && Number.isFinite(value);
@@ -169,8 +170,10 @@
   function renderSync() {
     if (!S.root) return;
     const missing = !core();
-    S.root.querySelector('#ot-sync').innerHTML = missing ? '<div class="ot-alert" role="alert">核心校验模块未加载。请确认 assistant-core → overtemperature-core → overtemperature 的加载顺序后重载页面。' + action('重新检查', 'refresh') + '</div>' : (S.error ? '<div class="ot-alert" role="alert">' + esc(S.error) + ' ' + action('重试读取', 'refresh') + '<small>读取失败的数据不作为当前共享结果；本机草稿不参与统计。</small></div>' : '') + '<span class="ot-sync-dot' + (S.busy ? ' ot-loading' : '') + '"></span><span>' + (S.busy ? '正在读取共享服务…' : S.syncedAt ? '最近服务端响应：' + esc(time(S.serverTime)) : '进入本页后读取共享数据') + '</span>' + (S.notice ? '<p class="ot-notice">' + esc(S.notice) + '</p>' : '');
-    S.root.setAttribute('aria-busy', String(S.busy));
+    const seed = seedApi();
+    const seedBanner = S.usingSeed && seed ? '<div class="ot-seed-banner"><div><strong>已加载 iplat_hourly 完整超温基线</strong><span>范围 ' + esc(seed.meta?.monthRange || '2025-07～2026-11') + ' · 共 ' + count(seed.meta?.pointCount || 260) + ' 个测点（' + count(seed.meta?.mappedPointCount || 192) + ' 个受热面就近映射）、' + count(seed.meta?.recordCount || 1380) + ' 条超温区间，可直接用于各点累计查询与炉管寿命预测修正。</span></div><div class="ot-actions">' + (S.serverEmpty ? '<button type="button" class="btn btn-primary" data-action="syncIplat"' + (S.syncingSeed ? ' disabled' : '') + '>' + (S.syncingSeed ? '正在同步到共享库…' : '一键同步基线到共享数据库') + '</button>' : '') + '</div></div>' : '';
+    S.root.querySelector('#ot-sync').innerHTML = missing ? '<div class="ot-alert" role="alert">核心校验模块未加载。请确认 assistant-core → overtemperature-core → overtemperature 的加载顺序后重载页面。' + action('重新检查', 'refresh') + '</div>' : (S.error ? '<div class="ot-alert" role="alert">' + esc(S.error) + ' ' + action('重试读取', 'refresh') + '<small>读取失败的数据不作为当前共享结果；本机草稿不参与统计。</small></div>' : '') + seedBanner + '<span class="ot-sync-dot' + (S.busy || S.syncingSeed ? ' ot-loading' : '') + '"></span><span>' + (S.busy ? '正在读取共享服务…' : S.syncingSeed ? '正在批量写入共享数据库…' : S.usingSeed ? '数据源：iplat_hourly 预置完整超温基线（快照日期 ' + esc(seed?.meta?.capturedDate || '2026-12-05') + '）' : S.syncedAt ? '最近服务端响应：' + esc(time(S.serverTime)) : '进入本页后读取共享数据') + '</span>' + (S.notice ? '<p class="ot-notice">' + esc(S.notice) + '</p>' : '');
+    S.root.setAttribute('aria-busy', String(S.busy || S.syncingSeed));
   }
   function renderFilters() {
     if (!S.root) return;
@@ -187,10 +190,13 @@
     if (!S.root) return;
     S.root.querySelectorAll('[role="tab"]').forEach(el => el.setAttribute('aria-selected', String(el.dataset.id === S.tab)));
     S.root.querySelector('#ot-content').setAttribute('aria-labelledby', 'ot-tab-' + S.tab);
+    const seed = seedApi();
+    const canOfferSync = seed && !S.usingSeed && finite(S.optionTotal) && S.optionTotal < (seed.meta?.pointCount || 260);
+    const syncBtn = canOfferSync ? '<button type="button" class="btn btn-secondary" data-action="syncIplat"' + (S.syncingSeed ? ' disabled' : '') + '>' + (S.syncingSeed ? '同步中…' : '补齐 iplat 完整基线') + '</button>' : '';
     const actions = S.tab === 'points'
-      ? action('新增测点 / 批量建点', 'newPoint') + action('导入测点台账', 'importPoints') + action('登记温度', 'newRecord', null, 'btn-primary')
-      : action('登记温度', 'newRecord') + action('导入月度报表', 'importReport', null, 'btn-primary');
-    S.root.querySelector('#ot-toolbar').innerHTML = '<div><strong>' + ({ analysis: '已核定区间累计', points: '测点台账', records: '人工温度记录' })[S.tab] + '</strong><small>' + ({ analysis: '先有依据，再做归属；未知状态绝不标为正常。', points: '机组与测量类型创建后不可变；区域和限值使用不可变版本。', records: '时点观察不累计；未结束区间不推算时长。' })[S.tab] + '</small></div><div class="ot-actions">' + actions + '</div>';
+      ? syncBtn + action('新增测点 / 批量建点', 'newPoint') + action('导入测点台账', 'importPoints') + action('登记温度', 'newRecord', null, 'btn-primary')
+      : syncBtn + action('登记温度', 'newRecord') + action('导入月度报表', 'importReport', null, 'btn-primary');
+    S.root.querySelector('#ot-toolbar').innerHTML = '<div><strong>' + ({ analysis: '各测点累计超温与寿命修正台账', points: '测点台账', records: '温度记录明细' })[S.tab] + '</strong><small>' + ({ analysis: '聚焦每个测点的累计超温并集时长与超限分档，自动输出关联炉管寿命预测修正系数。', points: '机组与测量类型创建后不可变；区域和限值使用不可变版本。', records: '时点观察不累计；未结束区间不推算时长。' })[S.tab] + '</small></div><div class="ot-actions">' + actions + '</div>';
   }
   function filterQuery(f = S.filters) {
     const from = f.from ? core().parseTime(f.from) : null, to = f.to ? core().parseTime(f.to) : null;
@@ -198,7 +204,106 @@
     if (from != null && to != null && from >= to) throw fail('结束时间必须晚于开始时间');
     return { unit: f.unit, sys: f.sys, pointId: f.pointId, q: f.q.trim(), from, to };
   }
+  function selectSeedPoints(seed, q) {
+    const sysSet = q.sys ? new Set(seed.configs.filter(c => (c.regions || []).some(r => canonicalSys(r.sys) === canonicalSys(q.sys))).map(c => c.pointId)) : null;
+    const ids = q.pointId ? new Set(String(q.pointId).split(',').filter(Boolean)) : null;
+    const kw = String(q.q || '').trim().toLowerCase();
+    return seed.points.filter(p =>
+      (!q.unit || p.unit === q.unit) &&
+      (!ids || ids.has(p.id)) &&
+      (!sysSet || sysSet.has(p.id)) &&
+      (!kw || [p.id, p.tag, p.name, p.location, p.panel, p.group].some(v => String(v || '').toLowerCase().includes(kw)))
+    );
+  }
+  function paginateSeed(items, cursor, limit) {
+    const size = limit || PAGE_SIZE;
+    const startIdx = cursor ? Math.max(0, Number(cursor) || 0) : 0;
+    const page = items.slice(startIdx, startIdx + size);
+    const nextCursor = startIdx + size < items.length ? String(startIdx + size) : null;
+    return { items: page, nextCursor, total: items.length };
+  }
+  function buildSeedSummary(q, tubeCode) {
+    const seed = seedApi().getSnapshot();
+    const nowAt = now();
+    const pts = selectSeedPoints(seed, q);
+    const ptIds = new Set(pts.map(p => p.id));
+    const cfgs = seed.configs.filter(c => ptIds.has(c.pointId));
+    const recs = seed.records.filter(r => ptIds.has(r.pointId) && r.status === 'active');
+    const win = { from: q.from ?? undefined, to: q.to ?? undefined };
+    const summary = core().summarize(recs, cfgs, win);
+    const byPtMap = new Map();
+    recs.forEach(r => { if (!byPtMap.has(r.pointId)) byPtMap.set(r.pointId, []); byPtMap.get(r.pointId).push(r); });
+    const byPoint = pts.map(p => {
+      const versions = cfgs.filter(c => c.pointId === p.id);
+      const own = byPtMap.get(p.id) || [];
+      return {
+        point: clone(p),
+        configs: clone(versions),
+        summary: core().summarize(own, versions, win),
+        lifetime: core().lifetimeSummary(own, versions, p, { now: nowAt })
+      };
+    });
+    const out = { summary, byPoint, durationSemantics: 'union_across_points_not_sum', lifetimeSemantics: 'per_exact_unit_tag_since_commissioning', serverTime: nowAt, fromSeed: true };
+    if (tubeCode) {
+      out.tubeEvidence = core().summarizeTube(tubeCode, seed.points, seed.configs, seed.records, { ...win, installedAt: q.installedAt, now: nowAt });
+    }
+    return out;
+  }
+  function buildSeedPointsPage(q, cursor) {
+    const seed = seedApi().getSnapshot();
+    const pts = selectSeedPoints(seed, q);
+    const page = paginateSeed(pts, cursor, PAGE_SIZE);
+    const ids = new Set(page.items.map(p => p.id));
+    return { items: clone(page.items), points: clone(page.items), configs: clone(seed.configs.filter(c => ids.has(c.pointId))), nextCursor: page.nextCursor, total: page.total, serverTime: now(), fromSeed: true };
+  }
+  function buildSeedRecordsPage(q, cursor) {
+    const seed = seedApi().getSnapshot();
+    const pts = selectSeedPoints(seed, q);
+    const ids = new Set(pts.map(p => p.id));
+    const recs = seed.records.filter(r =>
+      ids.has(r.pointId) &&
+      (q.to == null || r.startAt < q.to) &&
+      (q.from == null || r.endAt == null || r.endAt > q.from)
+    ).sort((a, b) => b.startAt - a.startAt || (a.id < b.id ? -1 : 1));
+    const page = paginateSeed(recs, cursor, PAGE_SIZE);
+    const pagePtIds = new Set(page.items.map(r => r.pointId));
+    return { items: clone(page.items), points: clone(pts.filter(p => pagePtIds.has(p.id))), configs: clone(seed.configs.filter(c => pagePtIds.has(c.pointId))), nextCursor: page.nextCursor, total: page.total, serverTime: now(), fromSeed: true };
+  }
+  function queryTubeEvidenceFromSeed(code, installedAt) {
+    const seed = seedApi();
+    if (!seed || !core()) return null;
+    const snap = seed.getSnapshot();
+    const nowAt = now();
+    const tubeEvidence = core().summarizeTube(code, snap.points, snap.configs, snap.records, { installedAt: installedAt ?? undefined, now: nowAt });
+    return { serverTime: nowAt, tubeEvidence, fromSeed: true };
+  }
+  function hydrateOptionsFromSeed() {
+    const seed = seedApi();
+    if (!seed) return;
+    const snap = seed.getSnapshot();
+    S.options.clear();
+    snap.points.forEach(p => { S.points.set(p.id, clone(p)); S.options.add(p.id); });
+    snap.configs.forEach(c => S.configs.set(c.id, clone(c)));
+    S.optionCursor = null; S.optionTotal = snap.points.length; S.optionsLoaded = true;
+  }
+  async function syncIplatToServer() {
+    if (S.syncingSeed) return;
+    S.syncingSeed = true; S.error = ''; S.notice = ''; renderSync(); renderToolbar();
+    try {
+      const res = await request('/sync-iplat', { method: 'POST', body: { requestId: 'sync-iplat-' + uid() } });
+      S.usingSeed = false; S.serverEmpty = false; S.optionsLoaded = false; S.allPointsLoaded = false;
+      S.notice = '已同步 iplat_hourly 超温基线至共享库：新增测点 ' + count(res.createdPoints) + ' 个、映射配置 ' + count((res.createdConfigs || 0) + (res.upgradedMappings || 0)) + ' 项、新增超温事件 ' + count(res.createdRecords) + ' 条（跳过已有 ' + count(res.skippedRecords) + ' 条）。';
+      resetPage();
+      window.dispatchEvent?.(new window.CustomEvent('bt-temperature-changed'));
+      await refresh({ force: true });
+    } catch (e) {
+      S.error = '同步共享数据库未完成：' + e.message;
+    } finally {
+      S.syncingSeed = false; renderSync(); renderToolbar();
+    }
+  }
   async function loadOptions(more) {
+    if (S.usingSeed && seedApi()) { hydrateOptionsFromSeed(); return; }
     const data = await request('/points' + query({ limit: PAGE_SIZE, cursor: more ? S.optionCursor : '' }));
     if (!Array.isArray(data.items)) throw fail('测点接口缺少 items，无法加载选项');
     accept(data);
@@ -222,15 +327,40 @@
     flight.epoch = ++S.epoch;
     return flight.promise;
   }
+  function canFallbackToSeed(err) {
+    if (!seedApi()) return false;
+    if (!err) return true;
+    return err.status === 0 || err.status === 404 || /未返回有效 JSON|无法连接共享服务/.test(String(err.message || ''));
+  }
   async function performRefresh(snapshot, epoch) {
     if (epoch !== S.epoch) return;
     const tab = snapshot.tab, cursor = snapshot.cursor, tubeCode = snapshot.tubeCode;
     S.busy = true; S.error = ''; renderSync();
     try {
       const q = filterQuery(snapshot.filters);
-      if (!S.optionsLoaded && !optionsFlight) optionsFlight = loadOptions(false).finally(() => { optionsFlight = null; });
-      const [data] = await Promise.all([request('/summary' + query(Object.assign({}, q, { tubeCode }))), optionsFlight]);
+      let data, useSeedNow = false;
+      try {
+        if (!S.optionsLoaded && !optionsFlight) optionsFlight = loadOptions(false).finally(() => { optionsFlight = null; });
+        const res = await Promise.all([request('/summary' + query(Object.assign({}, q, { tubeCode }))), optionsFlight]);
+        data = res[0];
+        if (seedApi() && S.optionTotal === 0 && Array.isArray(data?.byPoint) && data.byPoint.length === 0) {
+          S.serverEmpty = true;
+          useSeedNow = true;
+        } else {
+          S.serverEmpty = false;
+          S.usingSeed = false;
+        }
+      } catch (remoteErr) {
+        if (!canFallbackToSeed(remoteErr)) throw remoteErr;
+        S.serverEmpty = false;
+        useSeedNow = true;
+      }
       if (epoch !== S.epoch) return;
+      if (useSeedNow) {
+        S.usingSeed = true;
+        hydrateOptionsFromSeed();
+        data = buildSeedSummary(q, tubeCode);
+      }
       if (!data.summary || !Array.isArray(data.byPoint)) throw fail('统计接口缺少 summary / byPoint，未显示未确认的数据');
       if (tubeCode) {
         if (!data.tubeEvidence || data.tubeEvidence.errors?.length) throw fail((data.tubeEvidence?.errors || ['管段摘要未返回，不能使用全厂统计替代']).join('；'));
@@ -243,28 +373,33 @@
       S.summary = data;
       data.byPoint.forEach(row => { if (row.point) S.points.set(row.point.id, row.point); (row.configs || []).forEach(c => S.configs.set(c.id, c)); });
       if (tab === 'points') {
-        const list = await request('/points' + query({ unit: q.unit, sys: q.sys, q: q.q, cursor, limit: PAGE_SIZE }));
+        const list = S.usingSeed ? buildSeedPointsPage(q, cursor) : await request('/points' + query({ unit: q.unit, sys: q.sys, q: q.q, cursor, limit: PAGE_SIZE }));
         if (epoch !== S.epoch) return;
         if (!Array.isArray(list.items)) throw fail('测点列表响应不完整');
         accept(list); list.items.forEach(p => S.points.set(p.id, p)); S.list = list;
       } else if (tab === 'records') {
-        let ids = q.pointId, list;
-        if (q.q) {
-          // records 不支持 q：以不带 tubeCode 的服务端筛选结果确定 pointId，绝不以选项缓存截断记录。
-          const searchData = tubeCode ? await request('/summary' + query(q)) : data;
-          if (epoch !== S.epoch) return;
-          const matching = searchData.byPoint.map(row => row.point.id).filter(id => !ids || id === ids);
-          if (matching.length > 100) throw fail('关键词匹配超过 100 个测点，请缩小搜索或选择单个测点后查看记录');
-          if (!matching.length) list = { items: [], total: 0, nextCursor: null };
-          else { ids = matching.join(','); list = await request('/records' + query({ unit: q.unit, sys: q.sys, pointId: ids, from: q.from, to: q.to, cursor, limit: PAGE_SIZE, includeVoid: 'true' })); }
-        } else list = await request('/records' + query({ unit: q.unit, sys: q.sys, pointId: ids, from: q.from, to: q.to, cursor, limit: PAGE_SIZE, includeVoid: 'true' }));
+        let list;
+        if (S.usingSeed) {
+          list = buildSeedRecordsPage(q, cursor);
+        } else {
+          let ids = q.pointId;
+          if (q.q) {
+            // records 不支持 q：以不带 tubeCode 的服务端筛选结果确定 pointId，绝不以选项缓存截断记录。
+            const searchData = tubeCode ? await request('/summary' + query(q)) : data;
+            if (epoch !== S.epoch) return;
+            const matching = searchData.byPoint.map(row => row.point.id).filter(id => !ids || id === ids);
+            if (matching.length > 100) throw fail('关键词匹配超过 100 个测点，请缩小搜索或选择单个测点后查看记录');
+            if (!matching.length) list = { items: [], total: 0, nextCursor: null };
+            else { ids = matching.join(','); list = await request('/records' + query({ unit: q.unit, sys: q.sys, pointId: ids, from: q.from, to: q.to, cursor, limit: PAGE_SIZE, includeVoid: 'true' })); }
+          } else list = await request('/records' + query({ unit: q.unit, sys: q.sys, pointId: ids, from: q.from, to: q.to, cursor, limit: PAGE_SIZE, includeVoid: 'true' }));
+        }
         if (epoch !== S.epoch) return;
         if (!Array.isArray(list.items)) throw fail('记录列表响应不完整');
         S.list = list;
         accept(list); list.items.forEach(r => S.records.set(r.id, r));
       }
       S.next = S.tab === 'analysis' ? null : S.list.nextCursor || null; S.total = S.tab === 'analysis' ? data.byPoint.length : S.list.total;
-      renderFilters(); renderContent();
+      renderFilters(); renderToolbar(); renderContent();
       if (S.draft && S.draft.type === 'record') renderRecordContext();
     } catch (e) { if (epoch !== S.epoch) return; S.error = e.message; S.summary = null; S.list = null; renderContent(); }
     finally { if (epoch === S.epoch) { S.busy = false; renderSync(); renderContent(); } }
@@ -663,6 +798,59 @@
     const pointPicker = '<details><summary>选择对照测点</summary><div class="ot-time-picker">' + rows.map(row => '<label class="ot-check"><input type="checkbox" data-time-point="' + esc(row.point.id) + '"' + checked(!hiddenTimelinePoints.has(row.point.id)) + '>' + esc(timelinePoint(row.point)) + '</label>').join('') + '</div></details>';
     return '<div class="ot-viz-grid"><section class="ot-panel ot-viz-card">' + renderChart(rows, summaryScope) + '</section><section class="ot-panel ot-viz-card"><div id="ot-time-view">' + renderTimeline(timeline) + '</div>' + pointPicker + '</section></div>';
   }
+  function representativeTubeCode(p, configs) {
+    if (!p || (p.unit !== '1' && p.unit !== '2')) return '';
+    const sys = canonicalSys(p.system);
+    const pos = Number.isSafeInteger(p.directPos) && p.directPos > 0 ? p.directPos : (Array.isArray(p.coverageRange) && p.coverageRange[0] > 0 ? p.coverageRange[0] : null);
+    if (sys === 'DPGRQ') return p.unit + 'G-DPGRQ-GQ-L001-F001-F001-Q';
+    if (pos !== null) {
+      const pStr = 'L' + String(pos).padStart(3, '0');
+      if (sys === 'DGRQ') return p.unit + 'G-DGRQ-GQ-1KJ-' + pStr + '-D001-Q';
+      if (sys === 'DZRQ') return p.unit + 'G-DZRQ-GQ-1KJ-' + pStr + '-D001-Q';
+      if (sys === 'PSGRQ') return p.unit + 'G-PSGRQ-GQ-' + pStr + '-F001-Q';
+      if (sys === 'GGRQ') return p.unit + 'G-GGRQ-GQ-' + pStr + '-F001-Q';
+      if (sys === 'GZRQ') return p.unit + 'G-GZRQ-GQ-' + pStr + '-F001-Q';
+    }
+    const cfg = (configs || []).find(c => c && c.mappingConfirmed && Array.isArray(c.regions) && c.regions.length);
+    if (cfg && core()?.expandRegion) {
+      const exp = core().expandRegion(cfg.regions[0], p.unit, undefined, 1);
+      if (exp && exp.codes && exp.codes[0]) return exp.codes[0];
+    }
+    return '';
+  }
+  function renderPointCumulativeOverview(rows) {
+    const sorted = rows.slice().sort((a, b) => ((b.summary?.durationMs || 0) - (a.summary?.durationMs || 0)) || ((b.summary?.recordCount || 0) - (a.summary?.recordCount || 0)) || String(a.point?.tag || '').localeCompare(String(b.point?.tag || '')));
+    const overtempOnly = sorted.filter(r => (r.summary?.durationMs || 0) > 0 || (r.summary?.recordCount || 0) > 0);
+    const showAll = S.pointLedgerScope === 'all' || !overtempOnly.length;
+    const list = showAll ? sorted : overtempOnly;
+    const maxMs = sorted.reduce((m, r) => Math.max(m, r.summary?.durationMs || 0), 0) || 1;
+    const toggleHtml = '<div class="ot-ledger-switch" role="group" aria-label="测点范围"><button type="button" class="btn btn-secondary" data-action="pointScope" data-id="overtemp" aria-pressed="' + (!showAll) + '">有超温测点 (' + count(overtempOnly.length) + ')</button><button type="button" class="btn btn-secondary" data-action="pointScope" data-id="all" aria-pressed="' + showAll + '">全部测点 (' + count(sorted.length) + ')</button></div>';
+    const bodyRows = list.map(row => {
+      const p = row.point, sum = row.summary || {}, life = row.lifetime || {};
+      const cfg = core().resolveConfig(row.configs || [], p.id, now()) || (row.configs && row.configs[0]) || null;
+      const limitText = cfg && finite(cfg.limitC) ? degrees(cfg.limitC) : '未配';
+      const durMs = sum.durationMs || 0;
+      const pct = durMs > 0 ? Math.max(2, Math.min(100, Math.round(durMs / maxMs * 100))) : 0;
+      const hoursText = (durMs / 3600000).toFixed(2) + ' h';
+      const bands = Array.isArray(life.bands) ? life.bands : [];
+      const bandBadges = bands.some(b => b.ms > 0)
+        ? '<div class="ot-mini-bands">' + bands.map((b, idx) => b.ms > 0 ? '<span class="ot-mini-band ot-mb-' + idx + '" title="' + esc(b.label + '：' + clockDuration(b.ms)) + '">' + esc(b.label) + ' ' + esc(compactDuration(b.ms)) + '</span>' : '').join('') + '</div>'
+        : '<span class="ot-muted">—</span>';
+      const tfDirect = core().pointThermalFactor ? core().pointThermalFactor(p, bands, sum, { direct: true }) : { factor: 1, deltaPct: 0, eta: 0 };
+      const tfNear = core().pointThermalFactor ? core().pointThermalFactor(p, bands, sum, { direct: false }) : { factor: 1, deltaPct: 0, eta: 0 };
+      const factorCell = tfDirect.eta <= 0
+        ? '<span class="ot-badge ot-muted">辅助测点 · 不修正壁厚</span>'
+        : tfDirect.factor > 1
+          ? '<strong class="ot-factor-val">×' + tfDirect.factor.toFixed(3) + '</strong> <span class="ot-factor-pct">+' + tfDirect.deltaPct.toFixed(1) + '%</span>' + (p.directPos != null ? '<small>邻近排 ×' + tfNear.factor.toFixed(3) + '</small>' : '<small>区域壁温共享</small>')
+          : '<span class="ot-muted">×1.000（维持基线）</span>';
+      const repCode = representativeTubeCode(p, row.configs);
+      const panelHtml = (p.panel ? '<span>' + esc(p.panel) + '</span>' : badge('待确认', 'warn')) +
+        (p.system ? '<small>' + esc(systemLabel(p.system)) + '</small>' : '<small>' + esc(TYPES[p.measurementType] || p.measurementType) + '</small>') +
+        (repCode ? '<div class="ot-tube-jump"><button type="button" class="ot-link-btn" data-action="tube" data-id="' + esc(repCode) + '" title="打开 ' + esc(repCode) + ' 查看双轨寿命预测修正">查看炉管寿命修正 →</button></div>' : '');
+      return '<tr><td><button type="button" class="ot-point-focus" data-action="focusPoint" data-id="' + esc(p.id) + '">' + pointCell(p) + '</button></td><td>' + panelHtml + '</td><td>' + esc(limitText) + '</td><td><div class="ot-dur-cell"><strong>' + (durMs > 0 ? esc(clockDuration(durMs)) : '00:00:00') + '</strong><small>' + (durMs > 0 ? esc(hoursText) : '无超温时长') + '</small><div class="ot-dur-track"><i style="width:' + pct + '%"></i></div></div></td><td>' + count(sum.mergedCount || 0) + ' 段<small>记录 ' + count(sum.recordCount || 0) + ' 条</small></td><td>' + esc(degrees(sum.peakC)) + '<small>超限 ' + esc(degrees(sum.maxExcessC)) + '</small></td><td>' + bandBadges + '</td><td>' + factorCell + '</td></tr>';
+    });
+    return '<section class="ot-panel ot-point-ledger-card" aria-label="各测点累计超温与寿命修正总览"><div class="ot-ledger-head"><div><h3>各测点累计超温与炉管寿命修正总览</h3><p class="ot-help">每个测点按“机组 + DCS Tag”独立统计区间并集累计时长，并按超限幅度四档计算关联炉管的减薄速率热劣化修正系数 ×α（点击覆盖管排可直接查看单管双轨寿命预测）。</p></div>' + toggleHtml + '</div>' + table(['测点（点击筛选）', '关联受热面 / 覆盖管排', '定值限值', '累计超温时长（并集）', '超温段数', '最高峰值 / 最大超限', '投产以来超限分档', '炉管寿命修正系数 (×α)'], bodyRows) + '</section>';
+  }
   function backupSection(label, key, content) {
     return '<details class="ot-backup" data-backup="' + key + '"><summary>' + label + '</summary>' + content + '</details>';
   }
@@ -679,8 +867,9 @@
     const maxPointText = !s.recordCount ? '无有效登记' : !hasLimits ? '限值未配' : maxPointMs ? formatDuration(maxPointMs) : '无有效登记';
     const cards = [['超温点位', count(evidenceRows.length), '每个测点单独累计；同一测点不同时间都相加'], ['单点最长年累计', maxPointText, '取各测点单个年度的合计最大值，不合并不同测点'], ['单点投产以来最长', maxLifetimeMs ? formatDuration(maxLifetimeMs) : '无有效登记', '按精确点位分别累计，不同测点不相加'], ['涉及月份', count(monthly.months.length), '跨 ' + count(annual.years.length) + ' 个年度；按测点出现超温的自然月统计'], ['有效人工记录', count(s.recordCount), '时点 ' + count(s.observationCount) + ' / 区间 ' + count(s.intervalRecordCount) + ' · 未结束 ' + count(s.openCount)], ['窗口内确定峰值', degrees(s.peakC), s.peakIncludesObservations ? '含人工时点观察，不据此推算时长' : '完整覆盖记录提供的峰值'], ['最大确定超限', degrees(s.maxExcessC), '使用各记录生效时的有据限值']];
     const switches = Object.entries(ANALYSIS_VIEWS).map(([key, label]) => '<button type="button" class="btn btn-secondary" data-action="analysisView" data-id="' + key + '" aria-controls="ot-analysis-view" aria-pressed="' + (analysisView === key) + '">' + label + '</button>').join('');
-    let html = rows.length ? '<div class="ot-view-switch" role="group" aria-label="累计图表视图">' + switches + '</div><div id="ot-analysis-view">' + renderAnalysisView(data) + '</div>' : '';
-    html += '<div class="ot-stats">' + cards.map(([label, value, help]) => '<article class="ot-stat ot-panel"><h3>' + esc(label) + '</h3><strong>' + esc(value) + '</strong><small>' + esc(help) + '</small></article>').join('') + '</div>';
+    let html = '<div class="ot-stats">' + cards.map(([label, value, help]) => '<article class="ot-stat ot-panel"><h3>' + esc(label) + '</h3><strong>' + esc(value) + '</strong><small>' + esc(help) + '</small></article>').join('') + '</div>';
+    if (rows.length) html += renderPointCumulativeOverview(rows);
+    html += rows.length ? '<div class="ot-view-switch" role="group" aria-label="累计图表视图">' + switches + '</div><div id="ot-analysis-view">' + renderAnalysisView(data) + '</div>' : '';
     if (s.partialPeak || s.partial || s.peakFromClippedInterval || finite(s.estimatedPeakC)) html += '<div class="ot-caution">部分区间被筛选边界裁剪。原完整区间峰值参考：' + esc(degrees(s.estimatedPeakC)) + '；它不是本窗口确定峰值，不用于声称窗口最大超限。</div>';
     const activePoints = rows.filter(row => row.summary && row.summary.recordCount > 0).length;
     html += '<p class="ot-help">测点 ' + rows.length + ' 个 · 有超温证据 ' + count(activePoints) + ' 个 · 待确认映射 ' + rows.filter(row => { const c = core().resolveConfig(row.configs || [], row.point.id, now()); return !c || !c.mappingConfirmed; }).length + ' 个 · 最新记录 ' + esc(time(s.latestAt)) + '。手工登记未覆盖的时间不能解释为未超温。</p>';
@@ -1276,6 +1465,8 @@
     if (S.import && S.import.busy && !['closeImport'].includes(name)) return;
     try {
       if (name === 'refresh') { if (!core()) { renderSync(); return; } renderFilters(); await refresh({ force: true }); }
+      else if (name === 'syncIplat') await syncIplatToServer();
+      else if (name === 'pointScope' && (id === 'overtemp' || id === 'all')) { S.pointLedgerScope = id; renderContent(); }
       else if (name === 'tab') selectTab(id);
       else if (name === 'unit') { S.filters.unit = id; S.filters.pointId = ''; resetPage(); renderFilters(); await refresh(); }
       else if (name === 'analysisView' && S.tab === 'analysis' && !S.busy && Object.hasOwn(ANALYSIS_VIEWS, id) && id !== analysisView) {
@@ -1346,7 +1537,7 @@
     else { S.error = '页面切换入口尚未接入，请从导航进入“超温分析”'; renderSync(); }
     if (active()) refresh();
   }
-  window.BTOvertemperature = { init, refresh, request, openForTube, formatDuration, intervalTimeline, monthPointMatrix, yearPointMatrix, lifetimeMatrix };
+  window.BTOvertemperature = { init, refresh, request, openForTube, formatDuration, intervalTimeline, monthPointMatrix, yearPointMatrix, queryTubeEvidenceFromSeed, representativeTubeCode, lifetimeMatrix };
   function start() {
     init();
     // The bundle entry point refreshes after evidence wiring finishes. Static

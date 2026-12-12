@@ -53,14 +53,25 @@
         try {
           const query = new URLSearchParams({ tubeCode: id.code });
           if (id.installedAt !== null) query.set('installedAt', String(id.installedAt));
-          const payload = await global.BTOvertemperature.request('/summary?' + query, { signal: controller.signal });
+          let payload = await global.BTOvertemperature.request('/summary?' + query, { signal: controller.signal });
+          if (payload?.tubeEvidence?.status === 'unmapped' && (!Array.isArray(payload?.byPoint) || payload.byPoint.length === 0) && typeof global.BTOvertemperature.queryTubeEvidenceFromSeed === 'function') {
+            const seedPayload = global.BTOvertemperature.queryTubeEvidenceFromSeed(id.code, id.installedAt);
+            if (seedPayload?.tubeEvidence && seedPayload.tubeEvidence.status !== 'unmapped') payload = seedPayload;
+          }
           if (!payload?.tubeEvidence || !['available', 'unmapped', 'no-records'].includes(payload.tubeEvidence.status)) {
             throw new Error('共享接口未返回完整管段温度摘要，请检查服务版本。');
           }
           if (payload.tubeEvidence.errors?.length) throw new Error(payload.tubeEvidence.errors.join('；'));
-          result = { code: id.code, installedAt: id.installedAt, status: payload.tubeEvidence.status, evidence: payload.tubeEvidence, serverTime: payload.serverTime, loadedAt: Date.now() };
+          result = { code: id.code, installedAt: id.installedAt, status: payload.tubeEvidence.status, evidence: payload.tubeEvidence, serverTime: payload.serverTime, fromSeed: !!payload.fromSeed, loadedAt: Date.now() };
         } catch (err) {
-          result = failure(id.code, id.installedAt, err.name === 'AbortError' ? '读取温度证据超时；现有壁厚分析不受影响，请稍后刷新。' : (err.message || '读取共享温度证据失败。'));
+          const canSeed = typeof global.BTOvertemperature?.queryTubeEvidenceFromSeed === 'function' &&
+            (err.status === 0 || err.status === 404 || /未返回有效 JSON|无法连接共享服务/.test(String(err.message || '')));
+          const seedPayload = canSeed ? global.BTOvertemperature.queryTubeEvidenceFromSeed(id.code, id.installedAt) : null;
+          if (seedPayload?.tubeEvidence && !seedPayload.tubeEvidence.errors?.length) {
+            result = { code: id.code, installedAt: id.installedAt, status: seedPayload.tubeEvidence.status, evidence: seedPayload.tubeEvidence, serverTime: seedPayload.serverTime, fromSeed: true, loadedAt: Date.now() };
+          } else {
+            result = failure(id.code, id.installedAt, err.name === 'AbortError' ? '读取温度证据超时；现有壁厚分析不受影响，请稍后刷新。' : (err.message || '读取共享温度证据失败。'));
+          }
         } finally {
           clearTimeout(timer);
         }
@@ -133,13 +144,44 @@
     const scope = result.installedAt === null
       ? '当前管服役起点未登记：下列时长属于关联区域历史，不能视为当前这根管的累计暴露。'
       : '按最近换管日 ' + time(result.installedAt) + ' 裁剪当前管统计（日精度）；区域全部历史并集 ' + hours(area.durationMs) + '。';
+    const corr = core()?.computeThermalCorrection ? core().computeThermalCorrection(result) : null;
+    const corrBanner = corr && corr.applicable
+      ? '<p class="thermal-evidence-note"><strong>寿命预测热暴露修正系数：×' + corr.factor.toFixed(3) + (corr.hasOvertemp ? '（+' + corr.deltaPct.toFixed(1) + '%，' + esc(corr.couplingLabel) + '，等效热暴露 ' + corr.equivalentHours.toFixed(3) + ' h）' : '（无越限时长，维持几何基线）') + '</strong>' + (result.fromSeed ? ' · 数据源：iplat_hourly 预置超温基线' : '') + '</p>'
+      : '';
     return '<p class="thermal-evidence-note">' + esc(scope) + '</p>' +
+      corrBanner +
       (withoutLimits ? '<p class="thermal-evidence-note">' + withoutLimits + ' 个关联测点缺少有依据的限值，不能将其解释为0超温；汇总仅包含已确认区间。</p>' : '') +
       (noRecords ? '<p class="thermal-evidence-note">已有关联测点，但统计范围内无有效登记，不能判为正常。</p>' : '') +
       '<div class="thermal-evidence-metrics">' + metrics.map(([label, value]) => '<div><span>' + esc(label) + '</span><strong>' + esc(value) + '</strong></div>').join('') + '</div>' +
       ((s.partialPeak || s.partial) ? '<p class="thermal-evidence-note">部分区间已裁剪；整段峰值 ' + esc(degrees(s.estimatedPeakC)) + ' 仅作参考，不代表所选窗口内峰值。</p>' : '') +
       '<div class="table-wrap thermal-evidence-table"><table><thead><tr><th>关联测点</th><th>测量类型</th><th>已登记时长</th><th>历史版本及依据</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
       '<p class="thermal-evidence-note">截至本次读取的已登记历史；各测点时长取并集而非相加。同步时间：' + esc(time(Number(result.serverTime))) + '</p>';
+  }
+
+  function correctionText(corr, data) {
+    if (!corr) return '';
+    if (!corr.applicable) return '\n【超温热暴露寿命预测修正（双轨对照）】\n- 修正状态：' + (corr.reason || '维持几何测厚基线');
+    const lines = [
+      '',
+      '【超温热暴露寿命预测修正（双轨对照）】',
+      '- 修正依据：' + corr.reason,
+      '- 热劣化速率修正系数：×' + corr.factor.toFixed(3) + '（增幅 +' + corr.deltaPct.toFixed(1) + '%）'
+    ];
+    if (Array.isArray(corr.bandHours) && corr.hasOvertemp) {
+      lines.push('- 超限幅度四档时长：0～<5℃ ' + corr.bandHours[0].toFixed(3) + 'h / 5～<10℃ ' + corr.bandHours[1].toFixed(3) + 'h / 10～<20℃ ' + corr.bandHours[2].toFixed(3) + 'h / ≥20℃ ' + corr.bandHours[3].toFixed(3) + 'h（等效热暴露 ' + corr.equivalentHours.toFixed(3) + 'h）');
+    }
+    if (corr.forecastAvailable) {
+      lines.push('- 减薄速率对照：几何基线 ' + (data.rate || '--') + ' → 超温修正后 ' + corr.adjustedRateText);
+      lines.push('- 触阈年份对照：几何基线 ' + (data.thresholdYear || '--') + ' → 超温修正后 ' + corr.adjustedThresholdYear + '（修正 P50：' + corr.adjustedP50Year + '）');
+      if (!corr.priorBased) {
+        lines.push('- 触阈估算小时对照：几何基线 ' + (data.rulText || '--') + ' h → 超温修正后 ' + corr.adjustedRulText + ' h' + (Number.isFinite(corr.rulDeltaHours) && corr.rulDeltaHours !== 0 ? '（变化 ' + (corr.rulDeltaHours > 0 ? '+' : '') + corr.rulDeltaHours + ' h）' : ''));
+      }
+      if (corr.adjustedTwoYear) {
+        lines.push('- 两年后修正壁厚区间：' + corr.adjustedTwoYear.wallLow.toFixed(2) + '~' + corr.adjustedTwoYear.wallHigh.toFixed(2) + 'mm' + (corr.adjustedTwoYear.margin !== null ? '（裕量 ' + corr.adjustedTwoYear.margin.toFixed(2) + 'mm）' : ''));
+      }
+      lines.push('- 风险评级对照：几何基线 ' + (data.compositeRisk || data.status || '--') + ' → 超温修正后 ' + (corr.adjustedCompositeRisk || corr.adjustedStatus || '--'));
+    }
+    return lines.join('\n');
   }
 
   function cardContents(code, result) {
@@ -180,15 +222,18 @@
     const version = generation;
     const result = await load(data.target, options);
     if (version !== generation) return data;
-    const text = toText(result);
+    const corr = core()?.computeThermalCorrection ? core().computeThermalCorrection(result, data) : null;
+    const text = toText(result) + (corr ? correctionText(corr, data) : '');
     if (!Object.prototype.hasOwnProperty.call(data, 'thermalBaseReport')) data.thermalBaseReport = data.report || '';
     data.thermalEvidence = result;
+    data.thermalCorrection = corr;
     data.thermalText = text;
     data.report = data.thermalBaseReport + '\n\n【关联温度与超温辅助证据】\n' + text;
     if (data.compositeSignals) data.compositeSignals.thermalEvidence = result;
     if (global.document && global.__activeTubeAnalysis === data) {
       const report = document.getElementById('ai-report-text');
       if (report) report.textContent = data.report;
+      if (typeof global.renderThermalLifeCorrection === 'function') global.renderThermalLifeCorrection(data);
     }
     await hydrate();
     return data;
