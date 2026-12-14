@@ -31,7 +31,7 @@ assert.match(css, /\.ot-viz-card\s*\{/, '可视化卡片样式必须存在');
 assert.match(css, /\.ot-heat-legend\s*\{/, '热力图图例样式必须存在');
 assert.match(css, /\.ot-point-legend\s*\{/, '测点图例样式必须存在');
 assert.match(css, /\.ot-bar-row\s*\{[^}]*cursor:\s*pointer/, '可点击条形必须有指针提示');
-assert.match(css, /@media \(min-width: 1200px\)[\s\S]*\.ot-viz-grid\s*\{[^}]*minmax\(0, 2fr\) minmax\(0, 3fr\)/, '宽屏并排并给共轴时段图留出更宽空间，窄屏保持单列');
+assert.match(css, /@media \(min-width: 1050px\)[\s\S]*\.ot-viz-grid\s*\{[^}]*minmax\(0, 1\.32fr\) minmax\(0, 1fr\)/, '宽屏并排展示月度趋势与重点测点，窄屏保持单列');
 
 /* 月份 × 测点矩阵：按点按月做区间并集，管屏留空待检修确认，单元格可下钻。 */
 assert.match(ui, /function monthPointMatrix\(rows, limit\)/, '月份 × 测点矩阵数据函数必须存在');

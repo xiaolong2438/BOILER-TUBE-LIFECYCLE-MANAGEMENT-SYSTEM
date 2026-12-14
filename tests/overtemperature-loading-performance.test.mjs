@@ -118,12 +118,20 @@ function setup({ lazy = false, realCore = false } = {}) {
   t.calls.find(c => c.url.includes('/points')).finish({ items: [], total: 0 });
   await initial;
   const content = t.elements.get('#ot-content'), html = content.innerHTML;
-  assert.match(html, /测点超温时长排行[\s\S]*核定超温时段[\s\S]*精确数据与测点备查/);
+  assert.match(html, /每月超温测点数[\s\S]*测点超温时长排行/, '首屏以月度趋势和重点测点两张图为主');
   assert.match(html, /ot-rank-row[^>]*data-id="p"[\s\S]*ot-rank-row[^>]*data-id="q"/, 'ranking sorts by effective duration, not API order');
-  assert.match(html, /ot-time-overlap[\s\S]*data-lane="overlap"[\s\S]*2 个不同测点[\s\S]*ot-time-union/);
-  assert.equal((html.match(/<details class="ot-backup" data-backup="\w+">/g) || []).length, 4, 'all backup tables are folded by default');
-  assert.match(html, /data-backup="points"[\s\S]*data-action="pointRecord"[\s\S]*data-action="config"[\s\S]*data-action="editPoint"[\s\S]*data-action="historyPoint"[\s\S]*data-action="next"/);
-  assert.doesNotMatch(html, /ot-point-trend|ot-heatmap/, 'secondary views are not rendered initially');
+  assert.doesNotMatch(html, /<table/, '首屏不直接铺开表格');
+  assert.equal((html.match(/data-action="queryPanel"/g) || []).length, 4, '四类明细默认收起');
+  assert.match(html, /data-action="queryPanel" data-id="ledger"[^>]*aria-expanded="false"/, '台账查询默认收起');
+  assert.doesNotMatch(html, /ot-point-trend|ot-heatmap|ot-time-overlap/, '次要视图与时间轴不在首屏渲染');
+
+  await t.click('queryPanel', 'ledger');
+  assert.match(t.elements.get('#ot-query-body').innerHTML, /<table/, '点击查询才生成台账');
+  await t.click('queryPanel', 'ledger');
+  assert.equal(t.elements.get('#ot-query-body').innerHTML, '', '再次点击收起台账');
+
+  await t.click('analysisView', 'timeline');
+  assert.match(t.elements.get('#ot-analysis-view').innerHTML, /ot-time-overlap[\s\S]*data-lane="overlap"[\s\S]*2 个不同测点[\s\S]*ot-time-union/);
 
   await t.click('timelineDetail', undefined, { lane: 'overlap', index: '0' });
   const detail = t.elements.get('#ot-time-detail');
@@ -140,7 +148,7 @@ function setup({ lazy = false, realCore = false } = {}) {
   assert.match(report[1].scope, /对照 1\/2 个测点[\s\S]*多测点重叠 0:00:00/);
   assert.equal(report[1].rows.some(r => r[0].includes('# · Q')), false);
 
-  for (const [view, expected] of [['month', /月份 × 测点累计趋势[\s\S]*data-action="focusMonthPoint"/], ['year', /年度 × 测点累计趋势[\s\S]*data-action="focusYearPoint"/], ['distribution', /时段分布[\s\S]*不进入点位累计/], ['overview', /测点超温时长排行[\s\S]*无核定重叠/]]) {
+  for (const [view, expected] of [['month', /月份 × 测点累计趋势[\s\S]*data-action="focusMonthPoint"/], ['year', /年度 × 测点累计趋势[\s\S]*data-action="focusYearPoint"/], ['distribution', /时段分布[\s\S]*不进入点位累计/], ['overview', /每月超温测点数[\s\S]*测点超温时长排行/]]) {
     await t.click('analysisView', view);
     assert.match(t.elements.get('#ot-analysis-view').innerHTML, expected);
     assert.equal(content.innerHTML, html, 'switching the chart does not replace the backup table DOM');

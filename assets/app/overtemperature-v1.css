@@ -1,6 +1,6 @@
 /* 独立超温页面；沿用全站主题令牌，不改其他模块控件。 */
 #ot-app { color: var(--text); min-width: 0; }
-#ot-app .ot-shell { display: flex; flex-direction: column; gap: 16px; }
+#ot-app .ot-shell { display: flex; flex-direction: column; gap: 12px; }
 #ot-app .ot-header, #ot-app .ot-toolbar, #ot-app .ot-section-head, #ot-app .ot-pager { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
 #ot-app .ot-header h2 { font-size: 26px; margin: 4px 0 8px; letter-spacing: .02em; }
 #ot-app .ot-header p, #ot-app .ot-help { color: var(--text-dim); font-size: 12px; line-height: 1.8; margin: 4px 0; }
@@ -21,10 +21,21 @@
 #ot-app .ot-alert { color: var(--danger); }
 #ot-app .ot-alert small, #ot-app .ot-caution small, #ot-app .ot-tube-filter small { display: block; color: var(--text-dim); }
 #ot-app .ot-warning { color: var(--warn); }
-#ot-app .ot-unit-switch { display: inline-flex; gap: 4px; padding: 4px; background: var(--surface-sunken); border: 1px solid var(--line); border-radius: 9px; margin-bottom: 14px; }
+#ot-app .ot-unit-switch { display: inline-flex; gap: 4px; padding: 4px; background: var(--surface-sunken); border: 1px solid var(--line); border-radius: 9px; }
 #ot-app .ot-unit-switch .btn { border: 0; background: transparent; box-shadow: none; }
 #ot-app .ot-unit-switch [aria-pressed="true"] { background: var(--accent); color: #fff; }
+#ot-app .ot-title, #ot-app .ot-tabbar { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; }
+#ot-app .ot-title span { font-size: 12px; color: var(--text-dim); }
+#ot-app .ot-tabbar { justify-content: space-between; border-bottom: 1px solid var(--line); }
+#ot-app .ot-filter-form { display: flex; gap: 8px 14px; flex-wrap: wrap; align-items: center; }
 #ot-app .ot-filter-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 16px; align-items: end; }
+#ot-app details.ot-filter-more, #ot-app details.ot-tools, #ot-app details.ot-issue { padding: 0; margin: 0; border: 0; min-width: 0; }
+#ot-app .ot-filter-more > summary, #ot-app .ot-tools > summary { color: var(--accent); font-size: 13px; font-weight: 600; padding: 5px; }
+#ot-app .ot-filter-summary { flex: 1; min-width: 80px; font-size: 12px; color: var(--text-dim); overflow-wrap: anywhere; }
+#ot-app .ot-filter-more[open], #ot-app .ot-tube-filter { flex-basis: 100%; }
+#ot-app .ot-filter-more .ot-filter-grid { margin: 10px 0 4px; }
+#ot-app .ot-tools .ot-actions { padding-bottom: 10px; }
+#ot-app .ot-sync .btn { margin-left: 12px; padding: 0; min-height: 0; border: 0; background: transparent; box-shadow: none; color: var(--accent); }
 #ot-app .ot-filter-buttons { min-height: 40px; }
 #ot-app .ot-field { display: flex; flex-direction: column; min-width: 0; gap: 7px; margin: 0; font-size: 12px; }
 #ot-app .ot-field > span { color: var(--text); font-weight: 600; }
@@ -32,17 +43,44 @@
 #ot-app input, #ot-app select, #ot-app textarea { width: 100%; min-width: 0; font: inherit; color: var(--text); background: var(--surface-sunken); border: 1px solid var(--line); border-radius: 7px; padding: 9px 10px; box-sizing: border-box; }
 #ot-app select[multiple] { min-height: 98px; }
 #ot-app textarea { resize: vertical; min-height: 78px; }
-#ot-app .ot-tabs { display: flex; border-bottom: 1px solid var(--line); gap: 20px; }
+#ot-app .ot-tabs { display: flex; gap: 20px; }
 #ot-app .ot-tabs button { font: inherit; font-weight: 600; font-size: 14px; padding: 12px 4px; background: transparent; color: var(--text-dim); border: 0; border-bottom: 3px solid transparent; cursor: pointer; }
 #ot-app .ot-tabs [aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); }
 #ot-app .ot-toolbar strong { font-size: 15px; }
 #ot-app .ot-toolbar small { display: block; color: var(--text-dim); margin-top: 5px; font-size: 11px; }
-#ot-app .ot-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
-#ot-app .ot-stat { padding: 18px; min-height: 128px; }
-#ot-app .ot-stat h3 { font-size: 12px; font-weight: 500; color: var(--text-dim); margin: 0 0 13px; }
-#ot-app .ot-stat strong { display: block; font-size: 24px; line-height: 1.3; font-variant-numeric: tabular-nums; margin-bottom: 10px; overflow-wrap: anywhere; }
-#ot-app .ot-stat small { display: block; font-size: 11px; color: var(--text-dim); line-height: 1.6; }
-#ot-app .ot-stat:first-child { border-top: 3px solid var(--accent); }
+#ot-app .ot-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+#ot-app .ot-stat { padding: 15px 18px; min-width: 0; }
+#ot-app .ot-stat h3 { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 13px; font-weight: 600; margin: 0 0 9px; }
+#ot-app .ot-stat h3 span { color: var(--text-dim); font-weight: 400; font-size: 11px; }
+#ot-app .ot-stat strong { display: block; font-size: clamp(21px, 2vw, 30px); line-height: 1.25; font-variant-numeric: tabular-nums; margin-bottom: 7px; overflow-wrap: anywhere; }
+#ot-app .ot-stat small { display: block; font-size: 12px; color: var(--text-dim); line-height: 1.6; }
+#ot-app .ot-stats .ot-stat:first-child { background: linear-gradient(115deg, color-mix(in srgb, var(--accent) 12%, transparent), transparent), var(--surface-glass-1); border-color: color-mix(in srgb, var(--accent) 32%, var(--line)); }
+#ot-app .ot-stats .ot-stat:first-child strong { color: var(--accent); }
+#ot-app .ot-leader { background: none; border: 0; padding: 0; font: inherit; color: var(--accent); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+#ot-app .ot-leader:hover { text-decoration: underline; }
+#ot-app .ot-more-stats-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+#ot-app .ot-more-stats-grid .ot-stat { min-height: 0; padding: 14px; }
+#ot-app .ot-more-stats-grid .ot-stat strong { font-size: 20px; margin-bottom: 6px; }
+#ot-app .ot-analysis-controls { margin: 10px 0; }
+#ot-app .ot-attention-head h3 { font-size: 16px; margin: 0; }
+#ot-app .ot-analysis-controls .ot-view-switch { margin: 0; }
+#ot-app .ot-attention-panel { margin: 18px 0; padding: 18px; }
+#ot-app .ot-attention-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+#ot-app .ot-attention-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: start; gap: 10px; }
+#ot-app .ot-attention-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 9px; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-sunken); color: var(--text); text-align: left; font: inherit; line-height: 1.5; }
+#ot-app button.ot-attention-item:enabled, #ot-app .ot-issue-list button { cursor: pointer; }
+#ot-app button.ot-attention-item:enabled:hover, #ot-app summary.ot-attention-item:hover { border-color: var(--accent); }
+#ot-app .ot-issue-list { max-height: 240px; overflow: auto; }
+#ot-app .ot-issue-list button { background: transparent; border: 0; border-bottom: 1px solid var(--line); text-align: left; color: var(--text); font: inherit; font-size: 12px; padding: 10px 6px; width: 100%; overflow-wrap: anywhere; }
+#ot-app .ot-issue-list button:hover { color: var(--accent); background: var(--surface-sunken); }
+#ot-app .ot-attention-count { display: grid; place-items: center; min-width: 32px; padding: 0 4px; height: 32px; border-radius: 8px; font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; }
+#ot-app .ot-attention-count.is-open { color: var(--warn, #f59e0b); background: color-mix(in srgb, var(--warn, #f59e0b) 14%, transparent); }
+#ot-app .ot-attention-count.is-clear { color: var(--accent); background: color-mix(in srgb, var(--accent) 11%, transparent); }
+#ot-app .ot-attention-item strong, #ot-app .ot-attention-item small { display: block; overflow-wrap: anywhere; }
+#ot-app .ot-attention-item strong { font-size: 13px; }
+#ot-app .ot-attention-item small { color: var(--text-dim); font-size: 11px; line-height: 1.5; margin-top: 2px; }
+#ot-app .ot-point-ledger-card .ot-table-wrap { max-height: 65vh; }
+#ot-app .ot-point-ledger-card th { position: sticky; top: 0; z-index: 1; background: var(--bg-1, var(--surface-sunken)); }
 #ot-app .ot-table-wrap { border: 1px solid var(--line); border-radius: 10px; margin-top: 16px; overflow: auto; background: var(--surface-glass-1); }
 #ot-app .ot-table { min-width: 940px; width: 100%; }
 #ot-app .ot-table th { font-size: 11px; padding: 12px; white-space: normal; letter-spacing: 0; }
@@ -68,7 +106,7 @@
 #ot-app .ot-chart svg { display: block; width: 100%; max-width: 1000px; }
 #ot-app .ot-chart svg text { fill: var(--text); font: 12px sans-serif; }
 #ot-app .ot-chart svg rect { fill: var(--accent); opacity: .8; }
-#ot-app .ot-viz-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-bottom: 16px; align-items: start; }
+#ot-app .ot-viz-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; margin-bottom: 16px; align-items: stretch; }
 #ot-app #ot-analysis-view { margin-bottom: 16px; }
 #ot-app .ot-viz-card { padding: 18px; min-width: 0; }
 #ot-app .ot-viz-card .ot-chart { margin: 0; }
@@ -102,11 +140,24 @@
   font-weight: 700;
   box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 16%, transparent);
 }
-#ot-app .ot-rank-row[aria-pressed="true"] {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 10%, var(--bg-1, transparent));
-  box-shadow: 0 3px 12px color-mix(in srgb, var(--accent) 14%, transparent);
-}
+#ot-app .ot-viz-grid .ot-viz-card { padding: clamp(18px, 1.8vw, 30px); border-radius: 18px; }
+#ot-app .ot-viz-grid figcaption { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px; font-size: 16px; margin: 0 0 18px; }
+#ot-app .ot-viz-grid figcaption small { font-size: 12px; margin: 0; }
+#ot-app .ot-viz-grid .ot-viz-card:first-child { background: linear-gradient(155deg, color-mix(in srgb, var(--accent) 7%, transparent), transparent 55%), var(--surface-glass-1); }
+#ot-app .ot-peak { display: flex; gap: 8px 15px; flex-wrap: wrap; align-items: baseline; margin: 2px 0 18px; font-size: 12px; color: var(--text-dim); }
+#ot-app .ot-peak strong { font-size: 31px; color: var(--text-hi, var(--text)); font-variant-numeric: tabular-nums; }
+#ot-app .ot-month-bars { height: 156px; display: flex; margin: 0 8px 28px; border-bottom: 1px solid var(--line); background: linear-gradient(var(--line) 1px, transparent 1px) 0 0 / 100% 25%; }
+#ot-app .ot-month-bar { position: relative; flex: 1; display: flex; align-items: end; justify-content: center; min-width: 0; border: 0; background: transparent; padding: 0; color: var(--text-dim); cursor: pointer; font: inherit; }
+#ot-app .ot-month-bar i { width: 64%; max-width: 42px; min-height: 3px; border-radius: 5px 5px 0 0; background: linear-gradient(to top, color-mix(in srgb, var(--accent) 43%, transparent), color-mix(in srgb, var(--accent) 82%, transparent)); }
+#ot-app .ot-month-bar.is-peak i { background: linear-gradient(to top, #f3ab50, #ed7734); }
+#ot-app .ot-month-bar:disabled i { background: var(--line); }
+#ot-app .ot-month-bar:enabled:hover i, #ot-app .ot-month-bar:focus-visible i { background: var(--accent); }
+#ot-app .ot-month-bar span { position: absolute; top: calc(100% + 9px); left: 50%; transform: translateX(-50%); font-size: 11px; white-space: nowrap; }
+#ot-app .ot-query-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 18px; border-top: 1px solid var(--line); padding: 8px 0; }
+#ot-app .ot-query-bar button { font: inherit; font-size: 13px; padding: 9px 4px; background: transparent; cursor: pointer; border: 0; color: var(--text-dim); }
+#ot-app .ot-query-bar button::after { content: ''; display: inline-block; width: 5px; height: 5px; margin: 0 0 3px 10px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+#ot-app .ot-query-bar button[aria-expanded="true"]::after { transform: rotate(225deg); margin-bottom: 0; }
+#ot-app .ot-query-bar button:hover, #ot-app .ot-query-bar button[aria-expanded="true"] { color: var(--accent); }
 #ot-app .ot-backups { margin-top: 20px; }
 #ot-app .ot-backups h3 { font-size: 14px; display: flex; align-items: center; gap: 6px; }
 #ot-app .ot-backups h3::before { content: ''; width: 4px; height: 14px; border-radius: 2px; background: var(--accent); }
@@ -115,17 +166,15 @@
 #ot-app .ot-backup > summary { cursor: pointer; font-weight: 600; color: var(--text-hi, var(--text)); padding: 4px 0; }
 #ot-app .ot-backup[open] > summary { margin-bottom: 12px; color: var(--accent); }
 #ot-app summary:focus-visible, #ot-app .ot-time-detail:focus-visible, #ot-app .ot-time-plot:focus-visible, #ot-app .ot-trend-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-#ot-app .ot-rank ol { list-style: none; padding: 6px; margin: 0; max-height: 28rem; overflow: auto; border-radius: 10px; background: var(--surface-sunken); border: 1px solid var(--line); display: grid; gap: 4px; }
-#ot-app .ot-rank-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 12px; align-items: center; width: 100%; padding: 8px 10px; border: 1px solid var(--line-subtle, transparent); border-radius: 8px; font: inherit; font-size: 12px; text-align: left; color: var(--text); background: var(--bg-1, transparent); cursor: pointer; transition: transform .15s ease, border-color .15s ease, box-shadow .15s ease; }
-#ot-app .ot-rank-row:hover { border-color: color-mix(in srgb, var(--accent) 55%, transparent); transform: translateX(2px); box-shadow: 0 3px 10px rgba(0,0,0,.06); }
-#ot-app .ot-rank-key { min-width: 0; overflow-wrap: anywhere; font-weight: 600; color: var(--text-hi, var(--text)); }
-#ot-app .ot-rank-key small { display: block; color: var(--text-dim); font-weight: 400; margin-top: 2px; }
-#ot-app .ot-rank-value { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--accent); }
-#ot-app .ot-rank-track { grid-column: 1 / -1; height: 6px; border-radius: 99px; background: var(--surface-sunken); overflow: hidden; }
-#ot-app .ot-rank-track i { display: block; min-width: 2px; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 70%, var(--warn))); }
-#ot-app .ot-trend-scroll { overflow-x: auto; }
-#ot-app .ot-trend-scroll svg { min-width: 640px; }
-/* The label and plot share the same grid on every row, including the summaries. */
+#ot-app .ot-rank ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+#ot-app .ot-rank li { min-width: 0; }
+#ot-app .ot-rank-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 7px 10px; width: 100%; padding: 6px 0; border: 0; background: transparent; text-align: left; font: inherit; font-size: 13px; color: var(--text); cursor: pointer; }
+#ot-app .ot-rank-key { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#ot-app .ot-rank-row:hover .ot-rank-key, #ot-app .ot-rank-row[aria-pressed="true"] .ot-rank-key { color: var(--accent); }
+#ot-app .ot-rank-value { font-variant-numeric: tabular-nums; font-weight: 600; }
+#ot-app .ot-rank-track { grid-column: 1 / -1; height: 8px; border-radius: 99px; background: var(--surface-sunken); }
+#ot-app .ot-rank-track i { display: block; min-width: 2px; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 65%, #48cfbc)); }
+#ot-app .ot-rank-row:hover i { background: var(--accent); }
 #ot-app .ot-time-plot { max-height: 28rem; overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-sunken); padding: 4px 8px; }
 #ot-app .ot-time-axis-row { position: sticky; top: 0; z-index: 2; background: var(--surface-sunken); border-bottom: 1px solid var(--line); }
 #ot-app .ot-time-picker { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 4px 12px; max-height: 13rem; overflow: auto; }
@@ -200,9 +249,6 @@
 #ot-app summary { cursor: pointer; font-size: 12px; line-height: 1.8; }
 #ot-app pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; line-height: 1.7; max-height: 360px; overflow: auto; padding: 12px; background: var(--surface-sunken); margin-top: 10px; }
 #ot-app .ot-audit-diff { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-#ot-app .ot-seed-banner { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 10px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line)); background: color-mix(in srgb, var(--accent) 9%, var(--surface-sunken)); }
-#ot-app .ot-seed-banner strong { display: block; font-size: 13px; color: var(--text-hi, var(--text)); margin-bottom: 2px; }
-#ot-app .ot-seed-banner span { display: block; font-size: 12px; color: var(--text-dim); line-height: 1.6; }
 #ot-app .ot-point-ledger-card { margin: 14px 0 18px; }
 #ot-app .ot-ledger-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 12px; }
 #ot-app .ot-ledger-head h3 { margin: 0 0 4px; font-size: 16px; }
@@ -247,20 +293,32 @@ html[data-theme="glass"] #ot-app .ot-unit-switch [aria-pressed="true"] {
   color: #fff;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .32), 0 4px 12px -8px rgba(0, 0, 0, .6);
 }
-@media (min-width: 1200px) {
-  #ot-app .ot-viz-grid { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+@media (min-width: 1050px) {
+  #ot-app .ot-viz-grid { grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr); }
 }
 @media (max-width: 1120px) {
   #ot-app .ot-filter-grid, #ot-app .ot-region .ot-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #ot-app .ot-stat strong { font-size: 21px; }
+  #ot-app .ot-more-stats-grid, #ot-app .ot-attention-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
   #ot-app .ot-filter-grid, #ot-app .ot-form-grid, #ot-app .ot-region .ot-form-grid, #ot-app .ot-audit-diff { grid-template-columns: 1fr; }
-  #ot-app .ot-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #ot-app .ot-unit-switch { width: 100%; }
+  #ot-app .ot-query-bar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+  #ot-app .ot-query-bar button { font-size: 12px; text-align: left; }
+  #ot-app .ot-viz-grid .ot-chart { overflow: visible; }
+  #ot-app .ot-month-bars { height: 126px; margin-inline: 12px; }
+  #ot-app .ot-title { gap: 10px; }
+  #ot-app .ot-unit-switch .btn { flex: 1; padding-inline: 5px; }
+  #ot-app .ot-tabbar { padding-bottom: 8px; }
+  #ot-app .ot-ledger-switch { flex-wrap: wrap; flex-shrink: 1; }
+  #ot-app .ot-analysis-controls .btn { flex: auto; padding: 7px 4px; font-size: 11px; }
+  #ot-app .ot-stats, #ot-app .ot-more-stats-grid, #ot-app .ot-attention-grid { grid-template-columns: 1fr; }
+  #ot-app .ot-analysis-controls .ot-view-switch { display: flex; }
   #ot-app .ot-panel { padding: 14px; }
+  #ot-app .ot-attention-panel { padding: 14px; }
   #ot-app .ot-header h2 { font-size: 23px; }
   #ot-app .ot-tabs { gap: 16px; }
   #ot-app .ot-chart { overflow: auto; }
   #ot-app .ot-chart svg { min-width: 640px; }
 }
-@media (max-width: 380px) { #ot-app .ot-stats { grid-template-columns: 1fr; } }
