@@ -59,12 +59,18 @@ const dstAssets = join(DIST, 'assets');
 const srcFiles = walk(srcAssets);
 const dstFiles = walk(dstAssets);
 
-/* 按文件内容计算 8 位短哈希，自动写入入口 HTML 的 ?v= 缓存版本戳 */
+/* 按文件内容计算 8 位短哈希，自动写入入口 HTML 的 ?v= 缓存版本戳。
+ * 文本资源先归一到 LF 再哈希：仓库以 LF 存储，Windows 工作区是 CRLF，
+ * 若直接按原始字节计算，本地与 CI 会得到不同版本戳，dist 检查随之失败。 */
+const TEXT_ASSET = /\.(?:js|mjs|css|html|json|svg|txt|md|csv|map)$/i;
+const hashSource = file => TEXT_ASSET.test(file)
+  ? Buffer.from(readFileSync(file).toString('utf8').replace(/\r\n/g, '\n'), 'utf8')
+  : readFileSync(file);
 const assetHashes = new Map();
 const lazyVersions = {};
 for (const rel of srcFiles) {
   const key = 'assets/' + rel;
-  const hash = createHash('sha256').update(readFileSync(join(srcAssets, rel))).digest('hex').slice(0, 8);
+  const hash = createHash('sha256').update(hashSource(join(srcAssets, rel))).digest('hex').slice(0, 8);
   assetHashes.set(key, hash);
   if (rel.startsWith('app/') && rel.endsWith('.js')) lazyVersions[key] = hash;
 }
