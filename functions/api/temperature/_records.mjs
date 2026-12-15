@@ -1,4 +1,5 @@
-import { endpoint, readWrite, snapshot, object, text, id, newId, boolean, epoch, fail, stmt, guard, pointGuard, audit, commit, findPoint, checkRevision, validateCore, core, filters, selectPoints, selectRecords, paginate, rows, bounded, MAX_ROWS } from './_shared.mjs';
+import { endpoint, readWrite, snapshot, object, text, id, newId, boolean, epoch, fail, stmt, guard, pointGuard, audit, commit, findPoint, checkRevision, validateCore, core, filters } from './_shared.mjs';
+import { queryHistory, queryPage, summaryData } from './_queries.mjs';
 
 function recordInput(input, existing, data, point, tx) {
   object(input, 'record');
@@ -24,14 +25,7 @@ function recordInput(input, existing, data, point, tx) {
 function touchRecordSet(tx, row) {
   return stmt(tx.db, 'UPDATE temperature_points SET records_version = records_version + 1 WHERE id = ? AND revision = ?', row.id, row.revision);
 }
-export const listRecords = endpoint(async context => {
-  const filter = filters(context.request);
-  const data = await snapshot(context.db, true);
-  const points = selectPoints(data, filter);
-  const page = await paginate(selectRecords(data, points, filter), filter);
-  const pointIds = new Set(page.items.map(item => item.pointId));
-  return { ...page, points: points.filter(point => pointIds.has(point.id)), configs: data.configs.filter(config => pointIds.has(config.pointId)), serverTime: context.now };
-});
+export const listRecords = endpoint(context => queryPage(context, filters(context.request), true));
 export const createRecord = endpoint(async context => {
   const tx = await readWrite(context);
   if (tx.previous) return tx.previous;
@@ -68,40 +62,31 @@ export const editRecord = endpoint(async context => {
   ];
   return commit(tx, operations, { item, serverTime: tx.now }, { pointId: point.id, recordId });
 });
+function groupByPoint(items) {
+  const grouped = new Map();
+  for (const item of items) {
+    if (!grouped.has(item.pointId)) grouped.set(item.pointId, []);
+    grouped.get(item.pointId).push(item);
+  }
+  return grouped;
+}
 export const getSummary = endpoint(async context => {
   const filter = filters(context.request);
-  const data = await snapshot(context.db, true);
-  const points = selectPoints(data, filter);
-  const pointIds = new Set(points.map(point => point.id));
-  const configs = data.configs.filter(config => pointIds.has(config.pointId));
-  // Core applies the window; retain full history so summarizeTube can also
-  // return the area's lifetime evidence alongside the installed tube window.
-  const records = selectRecords(data, points, { ...filter, from: undefined, to: undefined, includeVoid: false });
+  const { points, configs, records } = await summaryData(context, filter);
   const window = { from: filter.from, to: filter.to };
+  const tubeEvidence = filter.tubeCode ? core().summarizeTube(filter.tubeCode, points, configs, records, { ...window, installedAt: filter.installedAt }) : undefined;
+  if (tubeEvidence && filter.url.searchParams.get('evidenceOnly') === '1') return { tubeEvidence, serverTime: context.now };
   const summary = core().summarize(records, configs, window);
-  const recordsByPoint = new Map();
-  records.forEach(record => {
-    if (!recordsByPoint.has(record.pointId)) recordsByPoint.set(record.pointId, []);
-    recordsByPoint.get(record.pointId).push(record);
-  });
+  const configsByPoint = groupByPoint(configs);
+  const recordsByPoint = groupByPoint(records);
   const byPoint = points.map(point => {
-    const versions = configs.filter(config => config.pointId === point.id);
+    const versions = configsByPoint.get(point.id) || [];
     const own = recordsByPoint.get(point.id) || [];
     return { point, configs: versions, summary: core().summarize(own, versions, window), lifetime: core().lifetimeSummary(own, versions, point, { now: context.now }) };
   });
-  const tubeEvidence = filter.tubeCode ? core().summarizeTube(filter.tubeCode, points, configs, records, { ...window, installedAt: filter.installedAt }) : undefined;
   return { summary, byPoint, ...(tubeEvidence ? { tubeEvidence } : {}), durationSemantics: 'union_across_points_not_sum', lifetimeSemantics: 'per_exact_unit_tag_since_commissioning', serverTime: context.now };
 });
-export const listHistory = endpoint(async context => {
+export const listHistory = endpoint(context => {
   const filter = filters(context.request);
-  const entityId = id(filter.url.searchParams.get('entityId'), 'entityId');
-  // A point timeline includes its configuration and record events; an exact
-  // config/record ID returns that entity's own immutable audit trail.
-  const result = await stmt(context.db, 'SELECT * FROM temperature_audit WHERE entity_id = ? OR point_id = ? ORDER BY at DESC, id DESC LIMIT ?', entityId, entityId, MAX_ROWS + 1).all();
-  const items = bounded(rows(result)).map(row => ({
-    id: row.id, entityId: row.entity_id, pointId: row.point_id, entityType: row.entity_type, action: row.action,
-    before: row.before_json === null ? null : JSON.parse(row.before_json), after: JSON.parse(row.after_json),
-    reason: row.reason, actor: row.actor, at: row.at, requestId: row.request_id
-  }));
-  return { ...await paginate(items, filter, true), serverTime: context.now };
+  return queryHistory(context, filter, id(filter.url.searchParams.get('entityId'), 'entityId'));
 });

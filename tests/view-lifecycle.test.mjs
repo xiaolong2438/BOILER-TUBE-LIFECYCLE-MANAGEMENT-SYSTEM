@@ -60,7 +60,7 @@ function sandbox(hash = '') {
   elements.set('topbar-title', element('topbar-title'));
   const storage = new Map();
   const ctx = vm.createContext({
-    console, userDB: { events: [], replacements: [] }, escapeHTML: value => String(value),
+    console, prepareCloudStartup: () => null, userDB: { events: [], replacements: [] }, escapeHTML: value => String(value),
     location: { hash }, history: { replaceState(_state, _title, value) { ctx.location.hash = value; } },
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)) },
     document: {

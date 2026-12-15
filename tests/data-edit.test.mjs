@@ -38,7 +38,8 @@ assert.match(js, /已选 \$\{selected\.length\} 项受热面/, "多选时触发�
 assert.match(js, /sysFilter && sysFilter\.length && !codes\.some\(c => sysFilter\.includes\(getCodeSystem\(c\)\)\)/, "任一勾选受热面命中即保留该行");
 assert.match(js, /CODE_SYSTEMS\.map\(item =>\s*'<label class="dm-multi-option">/, "复选框选项来自受热面系统表");
 assert.match(js, /function dmRowInScope\(boilerOf, codes, boilerFilter, sysFilter, codeQuery\)/);
-assert.match(html, /id="dm-code-search"[^>]*oninput="renderDataManagerTables\(\)"/, "编码查询输入框存在并联动刷新两张记录表");
+assert.match(html, /id="dm-code-search"[^>]*oninput="scheduleDataManagerRender\(\)"/, "编码查询使用短防抖后联动刷新两张记录表");
+assert.match(js, /function scheduleDataManagerRender\(\)[\s\S]*?\}, 220\)/, "连续键入时合并为一次台账筛选渲染");
 assert.match(js, /function getDmCodeQuery\(\)/);
 assert.match(js, /codeQuery && !codes\.some\(c => String\(c \|\| ''\)\.toUpperCase\(\)\.includes\(codeQuery\)\)/, "编码查询按包含匹配，事件旧码/新码任一命中");
 assert.match(js, /dmRowInScope\(eventBoiler\(r\), \[r\.code\], filter, sys, codeQuery\)/, "事件表应用受热面与编码查询过滤");

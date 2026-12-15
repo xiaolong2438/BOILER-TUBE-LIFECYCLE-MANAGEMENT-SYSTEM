@@ -95,6 +95,10 @@
   }
 
   function activeServiceCodes() {
+    return cachedTubeData('tube-viz:active:' + state.unit, collectActiveServiceCodes);
+  }
+
+  function collectActiveServiceCodes() {
     const retired = new Map(), installed = new Map(), codes = new Set();
     const latest = (map, code, date) => {
       if (!code) return;
@@ -186,22 +190,39 @@
     return state.surface ? { known: model.known.filter(r => inSurface(surfaceOf(r.code))), unknown: model.unknown.filter(r => inSurface(surfaceOf(r.code))) } : model;
   }
 
+  // 只共享原始分类。象限按记录累计，矩阵另行去重和处理同源冲突。
+  function* classifiedEvents() {
+    const cache = cachedTubeData('tube-viz:classifications', () => new WeakMap());
+    for (const event of userDB.events) {
+      if (!event.code || !inUnit(event.code) || ['报废更换', '安装投运'].includes(event.type)) continue;
+      if (!cache.has(event)) cache.set(event, classifyInspectionFindings(event));
+      const items = cache.get(event);
+      if (items.length) yield { event, code: normalizedTubeCode(event.code), items };
+    }
+  }
+
+  function quadrantEvidence() {
+    return cachedTubeData('tube-viz:evidence:' + state.unit, () => {
+      const hardness = hardnessList();
+      const hMap = new Map([...hardness.known, ...hardness.unknown].map(r => [r.code, r]));
+      const defectByCode = new Map();
+      for (const { code, items } of classifiedEvents()) {
+        const cur = defectByCode.get(code) || { confirmed: 0, uncertain: 0, keywords: [] };
+        for (const f of items) {
+          if (f.assertion === 'confirmed') { cur.confirmed++; cur.keywords.push(f.keyword); }
+          else if (f.assertion === 'uncertain') { cur.uncertain++; cur.keywords.push('待核:' + f.keyword); }
+        }
+        if (cur.confirmed || cur.uncertain) defectByCode.set(code, cur);
+      }
+      return { hMap, defectByCode };
+    });
+  }
+
   /* 四维换管决策象限数据：基于真实壁厚裕量、硬度偏离、缺陷极性与减薄压力，不凭空编造评分 */
   function decisionPoints() {
     return cachedTubeData('tube-viz:quadrant:' + state.unit, () => {
       const mMap = new Map(margins().known.map(r => [r.code, r]));
-      const hMap = new Map([...hardnessList().known, ...hardnessList().unknown].map(r => [r.code, r]));
-      const defectByCode = new Map();
-      for (const e of userDB.events) {
-        if (!e.code || !inUnit(e.code) || ['报废更换', '安装投运'].includes(e.type)) continue;
-        const code = normalizedTubeCode(e.code);
-        const cur = defectByCode.get(code) || { confirmed: 0, uncertain: 0, keywords: [] };
-        for (const f of classifyInspectionFindings(e)) {
-          if (f.assertion === 'confirmed') { cur.confirmed++; cur.keywords.push(f.keyword); }
-          else if (f.assertion === 'uncertain') { cur.uncertain++; cur.keywords.push('待核:' + f.keyword); }
-        }
-        defectByCode.set(code, cur);
-      }
+      const { hMap, defectByCode } = quadrantEvidence();
 
       const points = [];
       for (const [code, mRow] of mMap) {
@@ -246,18 +267,7 @@
     return cachedTubeData('tube-viz:quadrant-pending:' + state.unit, () => {
       const formalSet = new Set(decisionPoints().map(p => p.code));
       const uMap = new Map(margins().unknown.map(r => [r.code, r]));
-      const hMap = new Map([...hardnessList().known, ...hardnessList().unknown].map(r => [r.code, r]));
-      const defectByCode = new Map();
-      for (const e of userDB.events) {
-        if (!e.code || !inUnit(e.code) || ['报废更换', '安装投运'].includes(e.type)) continue;
-        const code = normalizedTubeCode(e.code);
-        const cur = defectByCode.get(code) || { confirmed: 0, uncertain: 0, keywords: [] };
-        for (const f of classifyInspectionFindings(e)) {
-          if (f.assertion === 'confirmed') { cur.confirmed++; cur.keywords.push(f.keyword); }
-          else if (f.assertion === 'uncertain') { cur.uncertain++; cur.keywords.push('待核:' + f.keyword); }
-        }
-        if (cur.confirmed || cur.uncertain) defectByCode.set(code, cur);
-      }
+      const { hMap, defectByCode } = quadrantEvidence();
       const codes = new Set([...uMap.keys(), ...hMap.keys(), ...defectByCode.keys()]);
       const pts = [];
       for (const code of codes) {
@@ -497,10 +507,8 @@
   function findings() {
     return cachedTubeData('tube-viz:findings:' + state.unit, () => {
       const facts = new Map(), polarities = new Map();
-      for (const event of userDB.events) {
-        if (!event.code || !inUnit(event.code) || ['报废更换','安装投运'].includes(event.type)) continue;
-        const code = normalizedTubeCode(event.code);
-        for (const f of classifyInspectionFindings(event)) {
+      for (const { event, code, items } of classifiedEvents()) {
+        for (const f of items) {
           const subject = JSON.stringify([code, f.sourceKey, f.keyword]);
           const key = JSON.stringify([subject, f.assertion, f.clause]);
           if (facts.has(key)) continue;
@@ -548,8 +556,7 @@
     return button('basket-toggle', picked ? '✓ 已入停炉候选篮' : '+ 加入换管/割管候选', code, `class="tv-button tv-btn-basket${picked ? ' is-picked' : ''}"`);
   }
 
-  function basketDrawerHTML() {
-    const list = loadBasket();
+  function basketDrawerHTML(list) {
     if (!state.basketOpen) return '';
     return `<section class="tv-basket-drawer" aria-label="停炉换管与割管候选篮">
       <div class="tv-basket-head">
@@ -579,15 +586,15 @@
   }
 
   function header() {
-    const observed = state.mode === 'margin' || state.mode === 'quadrant' || state.mode === 'panel-profile' || state.mode === 'outage-delta'
-      ? [...margins().known, ...margins().unknown].map(r => surfaceOf(r.code))
-      : state.mode === 'hardness'
-        ? [...hardnessList().known, ...hardnessList().unknown].map(r => surfaceOf(r.code))
-        : findings().surfaces;
+    const kind = state.mode === 'hardness' ? 'hardness' : 'margin';
+    const observed = state.mode === 'findings' ? findings().surfaces : cachedTubeData(`tube-viz:surfaces:${kind}:${state.unit}`, () => {
+      const { known, unknown } = kind === 'hardness' ? hardnessList() : margins();
+      return [...new Set([...known, ...unknown].map(r => surfaceOf(r.code)))];
+    });
     const surfaces = [...new Set([...CODE_SYSTEMS.map(r => r.sys), ...observed, state.surface].filter(Boolean))];
-    const basketCount = loadBasket().length;
+    const basket = loadBasket(), basketCount = basket.length;
     return `<div class="tv-header"><div><div class="tv-kicker">管段综合分析 · 本地记录驾驶舱</div><h3>换管决策沙盘：象限、屏间剖面、跨期劣化与缺陷证据</h3></div><div class="tv-controls"><label>机组 <select data-tv-unit aria-label="管段图表机组">${['all','1','2'].map(u=>`<option value="${u}" ${u === state.unit ? 'selected' : ''}>${u === 'all' ? '全部机组' : u+'号炉'}</option>`).join('')}</select></label><label>受热面 <select data-tv-surface aria-label="管段图表受热面"><option value="">全部受热面</option>${surfaces.map(sys=>`<option value="${h(sys)}" ${sys === state.surface ? 'selected' : ''}>${h(drawingSurfaceLabel(sys))}</option>`).join('')}</select></label><button type="button" class="tv-button tv-basket-trigger${basketCount ? ' has-items' : ''}" data-tv="basket-open" ${pressed(state.basketOpen)}>停炉候选篮 <strong>${basketCount}</strong></button>${button('report','加入报告')}</div></div>
-      ${basketDrawerHTML()}
+      ${basketDrawerHTML(basket)}
       <div class="tv-controls tv-mode-tabs" role="group" aria-label="图表切换">${button('mode','换管决策象限','quadrant',pressed(state.mode === 'quadrant'))}${button('mode','屏间风险剖面','panel-profile',pressed(state.mode === 'panel-profile'))}${button('mode','跨期劣化对比','outage-delta',pressed(state.mode === 'outage-delta'))}${button('mode','壁厚裕量排序','margin',pressed(state.mode === 'margin'))}${button('mode','硬度劣化排行','hardness',pressed(state.mode === 'hardness'))}${button('mode','缺陷证据气泡矩阵','findings',pressed(state.mode === 'findings'))}</div>`;
   }
 
@@ -1238,6 +1245,8 @@
     const b = event.target.closest('[data-tv]');
     if (!b) return;
     const {tv:action,key} = b.dataset;
+    const sameTab = (action === 'mode' || action === 'group') && state[action] === key;
+    if (sameTab && !state.page && !state.code && !state.cell && !state.qCluster && !state.panelKey) return;
     const returnTo = action === 'clear' ? (state.mode === 'findings' ? ['cell',state.cell] : state.qCluster ? ['qcluster',state.qCluster] : state.panelKey ? ['panel',state.panelKey] : ['tube',state.code]) : [action,key];
     if (action==='report') { report(); return; }
     if (action==='profile' || action==='trend') { openLocal(key,action==='trend'); return; }
@@ -1269,15 +1278,16 @@
     if (action==='cell') { state.cell=key; state.detailPage=0; }
     if (action==='detail-page') state.detailPage=Number(key);
     if (action==='clear') resetSelection();
-    refresh();
     const host = state.mode === 'findings' ? byId('tubeFindingsMatrix') : byId('tubeMarginRanking');
-    const controls = [...byId('tubeMarginRanking').querySelectorAll('[data-tv]'), ...byId('tubeFindingsMatrix').querySelectorAll('[data-tv]')];
+    refresh(state.mode === 'findings' && ['cell','detail-page','clear'].includes(action));
     const focus = ['cell','tube','qcluster','panel','detail-page'].includes(action) ? host.querySelector('[data-tv-detail]') :
-      controls.find(el=>el.dataset.tv===returnTo[0] && el.dataset.key===returnTo[1] && !el.disabled) ||
+      [...byId('tubeMarginRanking').querySelectorAll('[data-tv]'), ...byId('tubeFindingsMatrix').querySelectorAll('[data-tv]')]
+        .find(el=>el.dataset.tv===returnTo[0] && el.dataset.key===returnTo[1] && !el.disabled) ||
       (action === 'page' ? host.querySelector('.tv-rank') : null) || host.querySelector('button:not(:disabled)');
     focus?.focus();
   }
-  function refresh() {
+  let thermalTimer;
+  function refresh(matrixOnly = false) {
     const rank = byId('tubeMarginRanking'), matrix = byId('tubeFindingsMatrix');
     if (!rank || !matrix || !document.querySelector('#view-tube-analysis.active')) return;
     rank.onclick=matrix.onclick=onClick;
@@ -1294,11 +1304,13 @@
       : state.mode === 'margin' ? marginChart()
       : state.mode === 'hardness' ? hardnessChart()
       : '';
-    rank.innerHTML=`<div class="card tube-viz">${header()}${primary}</div>`;
+    if (!matrixOnly || !showFindings) rank.innerHTML=`<div class="card tube-viz">${header()}${primary}</div>`;
+    if (showFindings) matrix.innerHTML=`<div class="card tube-viz">${matrixChart()}</div>`;
+    else if (!matrix.hidden && matrix.firstChild) matrix.innerHTML='';
     matrix.hidden=!showFindings;
-    matrix.innerHTML=showFindings ? `<div class="card tube-viz">${matrixChart()}</div>` : '';
-    if (state.code && typeof window !== 'undefined' && window.BTQuadTimeline && typeof window.BTQuadTimeline.hydrateThermal === 'function') {
-      setTimeout(() => window.BTQuadTimeline.hydrateThermal(), 25);
+    clearTimeout(thermalTimer);
+    if (state.code && typeof window.BTQuadTimeline?.hydrateThermal === 'function') {
+      thermalTimer = setTimeout(() => window.BTQuadTimeline.hydrateThermal(rank), 25);
     }
   }
   window.BTTubeViz={refresh};

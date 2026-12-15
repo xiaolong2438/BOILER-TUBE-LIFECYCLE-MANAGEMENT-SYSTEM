@@ -15,7 +15,7 @@
  *   - overtemperature-core-v1.js 加载时校验 BTAssistantCore 已存在，会抛错，
  *     因此 assistant-core 必须排在其前面；
  *   - assistant-v1.js 是接线层，最后加载以完成助手挂载；
- *   - 同组内脚本严格按数组顺序串行加载。
+ *   - 显式请求后并行预载同组脚本，仍按数组顺序逐个执行。
  * ============================================================ */
 (function (global) {
   'use strict';
@@ -61,15 +61,39 @@
     console.warn('[懒加载] ' + message);
   }
 
+  const preloaded = new Set();
+  const eagerCore = src => src === 'assets/app/assistant-core-v1.js' && typeof global.BTAssistantCore?.canonicalTubeCode === 'function';
+
+  function scriptUrl(src) {
+    const ver = global.__BT_ASSET_V__?.[src];
+    return ver && !src.includes('?') ? src + '?v=' + ver : src;
+  }
+
+  function preloadDependencies(list) {
+    // 仅提示浏览器下载，执行和失败重试仍由 loadScript 控制。离线文件直接按顺序加载。
+    if (list.length < 2 || global.location?.protocol === 'file:' || !global.document?.head) return;
+    const pending = list.filter(src => !eagerCore(src) && !scriptPromises.has(src));
+    for (const src of pending.slice(1)) {
+      if (preloaded.has(src)) continue;
+      try {
+        const link = global.document.createElement('link');
+        if (!link.relList?.supports?.('preload')) return;
+        link.rel = 'preload';
+        link.as = 'script';
+        link.href = scriptUrl(src);
+        global.document.head.appendChild(link);
+        preloaded.add(src);
+      } catch (_) { return; } // 预载不可用不影响脚本注入。
+    }
+  }
+
   function loadScript(src) {
-    // The eager identity core may already be available before optional UI groups.
-    if (src === 'assets/app/assistant-core-v1.js' && typeof global.BTAssistantCore?.canonicalTubeCode === 'function') return Promise.resolve(src);
+    if (eagerCore(src)) return Promise.resolve(src);
     const cached = scriptPromises.get(src);
     if (cached) return cached;
     const promise = new Promise((resolve, reject) => {
       const el = global.document.createElement('script');
-      const ver = global.__BT_ASSET_V__ && global.__BT_ASSET_V__[src];
-      el.src = ver && !src.includes('?') ? (src + '?v=' + ver) : src;
+      el.src = scriptUrl(src);
       el.async = true;
       el.onload = () => resolve(src);
       el.onerror = () => {
@@ -83,6 +107,7 @@
   }
 
   function loadInOrder(list) {
+    preloadDependencies(list);
     return list.reduce((chain, src) => chain.then(() => loadScript(src)), Promise.resolve());
   }
 

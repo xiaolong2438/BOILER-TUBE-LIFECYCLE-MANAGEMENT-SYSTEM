@@ -86,7 +86,7 @@ test('strict epoch and Beijing datetime parsing', () => {
   assert.equal(ms(0), 0);
   assert.equal(ms(-1), -1);
   assert.equal(ms(expected), expected);
-  assert.equal(Core.formatTime(expected), '2026-01-31 22:00:00 +08:00');
+  assert.equal(Core.formatTime(expected), '2026-01-31 22:00:00');
   assert.equal(Core.toInputTime(expected), '2026-01-31T22:00:00');
 });
 
@@ -340,7 +340,7 @@ test('merge handles overlap, adjacency, duplicates, sorting, midnight and month 
   const before = plain(intervals);
   assert.deepEqual(Core.mergeIntervals(intervals), [{ startAt:t0,endAt:t0+4*H },{ startAt:t0+6*H,endAt:t0+7*H }]);
   assert.deepEqual(intervals, before);
-  assert.equal(Core.formatTime(t0+4*H), '2026-02-01 02:00:00 +08:00');
+  assert.equal(Core.formatTime(t0+4*H), '2026-02-01 02:00:00');
 });
 
 test('merge clips windows before merging and never invents open duration', () => {
@@ -351,6 +351,42 @@ test('merge clips windows before merging and never invents open duration', () =>
   assert.deepEqual(Core.mergeIntervals(r, { from:'bad' }), []);
   assert.deepEqual(Core.mergeIntervals(r, { from:t0+H,to:t0 }), []);
   assert.deepEqual(Core.mergeIntervals(r, { from:'2026-01-31T23:00',to:'2026-02-01T00:00' }), [{ startAt:t0+H,endAt:t0+2*H }]);
+});
+
+test('indexed windows agree with single-record validation on unsorted, ambiguous and repeated versions', () => {
+  const versions = [
+    config({ id:'next', effectiveFrom:t0 + 2*H }),
+    config({ id:'shared', pointId:'other', effectiveFrom:t0 - H, limitC:610 }),
+    config({ id:'shared', effectiveFrom:t0 - H }),
+    config({ id:'conflict', effectiveFrom:t0 + H }),
+    config({ id:'tie', effectiveFrom:Core.toInputTime(t0 + H) }),
+    config({ id:'invalid', effectiveFrom:'bad' })
+  ];
+  for (const configs of [versions, versions.concat(config({ id:'shared', effectiveFrom:t0 }))]) {
+    const records = [];
+    for (const c of configs) for (let i = -2; i <= 3; ++i) {
+      const startAt = t0 + i*H;
+      const base = { pointId:c.pointId, configId:c.id, startAt };
+      records.push(observation({ ...base, id:`o${records.length}` }));
+      for (const endAt of [null, startAt + H, startAt + H + 1]) records.push(record({ ...base, id:`r${records.length}`, endAt }));
+    }
+    for (const r of records) {
+      const valid = Core.validateRecord(r, point(r.pointId), configs, now).ok;
+      assert.equal(Core.summarize([r], configs).recordCount, Number(valid), r.id);
+      assert.equal(Core.bandSummary([r], configs).recordCount, Number(valid && r.endAt !== null), r.id);
+    }
+  }
+});
+
+test('batch summaries read version timestamps per configuration rather than per record', () => {
+  let reads = 0;
+  const configs = Array.from({ length:100 }, (_, i) => ({ ...config({ id:'c' + i }), get effectiveFrom() { reads++; return t0 + i*H; } }));
+  const records = Array.from({ length:1000 }, (_, i) => record({ id:'r' + i, configId:'c99', startAt:t0 + 99*H, endAt:t0 + 100*H }));
+  const life = Core.lifetimeSummary(records, configs, point(), { now });
+  assert.equal(life.recordCount, records.length);
+  assert.equal(life.durationMs, H);
+  assert.equal(life.bandDurationMs, H);
+  assert.ok(reads <= 2 * configs.length, `unexpected version scans: ${reads}`);
 });
 
 test('summary counts evidence records but unions overlap and adjacent durations', () => {

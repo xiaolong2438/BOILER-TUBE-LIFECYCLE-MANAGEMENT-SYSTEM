@@ -1,3 +1,4 @@
+import vm from 'node:vm';
 import { readFileSync } from "node:fs";
 import { strict as assert } from "node:assert";
 import { dirname, resolve } from "node:path";
@@ -70,4 +71,123 @@ assert.match(html, /现场结果|责任人|完成日期|备注/, "exported check
 assert.match(html, /计划项|受热面|重点补充\/扩大检查范围/, "exported checklist should carry maintenance plan detail in the data-entry description column");
 assert.match(html, /renderMaintenancePlan\(\)/, "maintenance plan should render during initialization");
 
-console.log("ok - 6-year maintenance module plan is wired");
+// 使用真实矩阵与视图生命周期，只替换宿主 DOM、下载和计时器。
+const app = readFileSync(resolve(here, '../assets/app/app-v7.9.js'), 'utf8');
+const viz = readFileSync(resolve(here, '../assets/app/workload-viz-v1.js'), 'utf8');
+function maintenanceHarness(source, db) {
+  const elements = new Map();
+  const el = id => {
+    if(!elements.has(id)) elements.set(id, { id, value: '', classList: { remove() {}, toggle() {} }, scrollIntoView() {}, addEventListener() {} });
+    return elements.get(id);
+  };
+  el('maintenanceCycleStart').value = '2026';
+  el('maintenanceSurfaceFilter').options = ['all', 'SLB', 'GZRQ'].map(value => ({ value }));
+  const view = el('view-maintenance-plan');
+  let active = el('view-dashboard');
+  view.classList.toggle = (_, on) => { if(on) active = view; };
+  let download;
+  const ctx = vm.createContext({
+    console, window: {}, URLSearchParams, setInterval() {}, setTimeout() {}, Blob,
+    URL: { createObjectURL(blob) { download = blob; return 'blob:test'; }, revokeObjectURL() {} },
+    location: { protocol: 'file:', search: '', hash: '' }, history: { replaceState() {} },
+    localStorage: { getItem: key => key === 'boiler_user_db' ? JSON.stringify(db) : key === 'blcms-demo-data' ? 'off' : null },
+    document: {
+      body: el('body'), getElementById: el, addEventListener() {}, createElement: () => ({ click() {} }),
+      querySelector: selector => selector === '.view.active' ? active : null,
+      querySelectorAll: selector => selector === '.view' ? [view] : []
+    }
+  });
+  const run = code => vm.runInContext(code, ctx);
+  run(source.slice(0, source.indexOf('// ========== INIT ==========')));
+  run(viz);
+  const calls = { heat: 0, positions: 0 };
+  ctx.window.BTWorkloadViz.renderHeatmap = (rows, options) => {
+    calls.heat++;
+    return ctx.window.BTWorkloadViz.heatData(rows, options.surface);
+  };
+  for(const name of ['matrixExpandCodes', 'buildMaintenanceOverdueRows', 'buildMaintenanceOutagePlan', 'getOverdueStats', 'renderMaintenancePlan']) {
+    const original = ctx[name];
+    calls[name] = 0;
+    ctx[name] = (...args) => {
+      calls[name]++;
+      const value = original(...args);
+      if(name === 'matrixExpandCodes') calls.positions += value.length;
+      return value;
+    };
+  }
+  run("viewLifecycle['maintenance-plan'].refresh = renderMaintenancePlan");
+  return { ctx, el, run, calls, download: () => download.text(), leave: () => { active = el('view-dashboard'); } };
+}
+
+const db = {
+  events: [
+    { code: '1G-SLB-WB-F000-R001-Q', date: '2014', type: '测厚' },
+    { code: '1G-SLB-WB-F000-R001-W001', date: '2018', type: '射线' },
+    { code: '2G-SLB-WB-F000-R002-Q', date: '2025', type: '检查', desc: '计划项：检查' },
+    { code: '1G-SLB-WB-F000-R999-Q', date: '2026', type: '硬度' }
+  ],
+  replacements: [{ oldCode: '1G-SLB-WB-F000-R003-Q', newCode: '1G-SLB-WB-F000-R004-Q', date: '2024' }]
+};
+const { ctx, run, el, calls, download, leave } = maintenanceHarness(app, db);
+const coverage = ctx.getDashboardInspectionCoverage('all');
+const tasks = ctx.collectDashboardTasks(4);
+assert.equal(coverage.seen, 2, '本地有效检查按管位去重，排除计划、换管');
+assert.equal(calls.buildMaintenanceOverdueRows, 0);
+const expanded = calls.positions;
+assert.equal(expanded, 2 * ctx.tubeLedgerMatrixStats().total);
+assert.equal(coverage.total, expanded + 1, '矩阵外的本地管位仍进入台账');
+for(const unit of ['1', '2']) {
+  run(`dashboardUnit = '${unit}'`);
+  ctx.getDashboardInspectionCoverage(unit);
+  ctx.collectDashboardTasks(4);
+}
+assert.equal(calls.positions, expanded, '切单炉复用已展开的管位');
+ctx.openDashboardMaintenance('all', 'all');
+assert.equal(calls.renderMaintenancePlan, 1);
+assert.equal(calls.heat, 1);
+assert.match(el('maintenancePlanSummary').innerHTML, new RegExp(`命中 ${coverage.gaps.toLocaleString()} 根`));
+const before = { ...calls };
+el('maintenanceOverdueThreshold').value = '8';
+ctx.renderMaintenancePlan();
+assert.deepEqual(calls, { ...before, renderMaintenancePlan: 2 }, '切阈值只更新摘要和明细');
+assert.match(el('maintenancePlanSummary').innerHTML, new RegExp(`命中 ${(coverage.gaps + 1).toLocaleString()} 根`));
+leave();
+ctx.openDashboardMaintenance('SLB', 'all');
+assert.equal(calls.renderMaintenancePlan, 3, '已初始化的检修视图跳转时也只刷新一次');
+assert.equal(calls.heat, 2, '受热面改变需要刷新热图');
+ctx.exportMaintenanceOverdueCSV();
+const csv = (await download()).split('\n');
+assert.equal(csv.length, coverage.bySurface.find(s => s.sys === 'SLB').gaps + 1, 'CSV 不受可见 120 行限制');
+assert.ok(csv.length > 121);
+el('maintenanceLocalChecks').checked = false;
+ctx.renderMaintenancePlan();
+assert.equal(calls.heat, 3);
+assert.equal(calls.buildMaintenanceOutagePlan, 1);
+const full = ctx.buildMaintenanceOverdueRows(2026, 'all');
+const eligible = full.filter(row => ['P1', 'P2', 'P3'].includes(row.priority));
+assert.equal(tasks.overdueCount, eligible.length);
+assert.deepEqual(Array.from(tasks.tasks, t => t.code), Array.from(eligible.slice(0, 4), r => r.code));
+assert.equal(eligible.length, coverage.total - 4, '复测口径包含计划文本中的检查与两条换管登记');
+assert.equal(calls.positions, expanded);
+run("userDB.events[0].type = userDB.events[1].type = '计划'; invalidateTubeDataCache()");
+assert.equal(ctx.getDashboardInspectionCoverage('1').seen, 1);
+assert.equal(calls.positions, expanded * 1.5, '修订后只展开所需单炉');
+
+// 小样本覆盖实际会被全厂未检行遮住的分层边界与名额规则。
+const sample = maintenanceHarness(app, { events: [], replacements: [] });
+const codes = Array.from({ length: 8 }, (_, i) => `1G-SLB-WB-F000-R00${i + 1}-Q`);
+sample.ctx.getGeneratedTubeLedgerRows = () => codes.map(code => ({ code, sys: 'SLB' })).reverse();
+sample.ctx.extractThicknessData = code => codes.indexOf(code) < 2 ? [{ val: codes.indexOf(code) + 1 }] : [];
+sample.ctx.resolveMaterialTheoryThickness = () => ({});
+sample.ctx.assessReplacementWarning = val => ({ level: val === 1 ? 'replace-soon' : 'replace', label: '检查' });
+sample.ctx.records = ['2014', '2012', '2020', '2018', '2016', '2014', '2014', '2011'].map((date, i) => ({ date, code: codes[i], type: '检查' }));
+sample.run('userDB.events = records');
+const mixed = sample.ctx.collectDashboardTasks(6);
+assert.equal(mixed.replaceCount, 2);
+assert.equal(mixed.overdueCount, 5, '排除换管和 P4，复测计数不受名额限制');
+assert.deepEqual(Array.from(mixed.tasks, row => row.code), [codes[1], codes[7], codes[5], codes[6], codes[0], codes[4]]);
+assert.deepEqual(Array.from(sample.ctx.collectDashboardTasks(2).tasks, row => row.code), [codes[1], codes[0]], '换管先占名额');
+assert.equal(sample.ctx.collectDashboardTasks(0).overdueCount, 5);
+assert.equal(sample.ctx.collectDashboardTasks(7).tasks.at(-1).priority, 'P3');
+
+console.log('ok - maintenance ledger, dashboard tasks, filters, lifecycle and CSV');

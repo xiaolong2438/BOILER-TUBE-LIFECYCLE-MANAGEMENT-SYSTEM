@@ -13,6 +13,9 @@ function setup({ lazy = false, realCore = false } = {}) {
   const root = { ...element(), addEventListener(name, fn) { listeners[name] = fn; }, contains() { return true; }, querySelectorAll() { return []; }, querySelector(id) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); } };
   const document = { readyState: 'complete', hidden: false, addEventListener() {}, getElementById(id) { return id === 'ot-app' ? root : id === 'view-overtemperature' ? { classList: { contains: () => active } } : null; } };
   const box = { console, document, URLSearchParams, setTimeout, clearTimeout, localStorage: { getItem() { return null; } }, BTOvertemperatureCore: { MATRIX: [], formatTime: String, parseTime: value => Number(value), resolveConfig() { return null; } }, fetch(url) { return new Promise(resolve => calls.push({ url, finish(data, status = 200) { resolve({ ok: status === 200, status, text: async () => JSON.stringify(data) }); } })); } };
+  let clock = Date.now();
+  box.Date = class extends Date { static now() { return clock; } };
+  box.advance = ms => { clock += ms; };
   box.window = box;
   if (lazy) box.BTLazy = { isReady() { return false; }, onReady(group, fn) { ready.push(fn); }, async ensure(group) { groups.push(group); if (failImport) throw new Error('simulated import failure'); vm.runInContext(parser, context); } };
   const context = vm.createContext(box);
@@ -20,7 +23,8 @@ function setup({ lazy = false, realCore = false } = {}) {
   vm.runInContext(source, context);
   const click = (action, id, data) => listeners.click({ target: { closest: () => ({ dataset: { action, id, ...data } }) } });
   const pick = (id, checked) => listeners.change({ target: { dataset: { timePoint: id }, checked } });
-  return { box, root, calls, groups, ready, elements, click, pick, setImportFailure(value) { failImport = value; }, setActive(value) { active = value; } };
+  const filter = values => listeners.submit({ preventDefault() {}, target: { id: 'ot-filter-form', elements: { namedItem: key => ({ value: values[key] || '' }) } } });
+  return { box, root, calls, groups, ready, elements, click, pick, filter, setImportFailure(value) { failImport = value; }, setActive(value) { active = value; } };
 }
 
 {
@@ -70,11 +74,15 @@ function setup({ lazy = false, realCore = false } = {}) {
   summaries[0].finish({ error: 'old failure' }, 500);
   await original;
   assert.doesNotMatch(t.elements.get('#ot-sync').innerHTML, /old failure|HTTP 500/, 'stale failures do not overwrite newer success');
+  t.box.advance(14999);
+  await t.box.BTOvertemperature.refresh();
+  assert.equal(t.calls.filter(c => c.url.includes('/summary')).length, 2, 'reuse the current scope within 15 seconds');
+  t.box.advance(1);
   const next = t.box.BTOvertemperature.refresh();
   await tick();
+  assert.equal(t.calls.filter(c => c.url.includes('/summary')).length, 3, 'reload at expiry');
   t.calls.at(-1).finish(summary('next'));
   await next;
-  assert.equal(t.calls.filter(c => c.url.includes('/summary')).length, 3, 'settled calls are not permanently cached');
 }
 
 {
@@ -86,21 +94,189 @@ function setup({ lazy = false, realCore = false } = {}) {
   await initial;
   await t.click('tab', 'records');
   await tick();
-  t.calls.at(-1).finish(summary('records'));
-  await tick();
   const oldRecords = t.calls.at(-1);
   assert.ok(oldRecords.url.includes('/records'));
+  assert.equal(t.calls.length, 3, 'changing tabs reuses the same scope');
   const changed = t.click('unit', '2');
   await tick();
-  assert.match(t.calls.at(-1).url, /unit=2/);
-  t.calls.at(-1).finish(summary('unit two'));
+  const concurrent = t.calls.filter(c => c.url.includes('unit=2'));
+  assert.equal(concurrent.length, 2);
+  concurrent.find(c => c.url.includes('/records')).finish({ items: [{ id: 'new', pointId: 'new', note: 'READY', kind: 'observation' }], total: 1 });
   await tick();
-  t.calls.at(-1).finish({ items: [], total: 0 });
+  assert.match(t.elements.get('#ot-content').innerHTML, /READY/, 'page renders while summary is pending');
+  concurrent.find(c => c.url.includes('/summary')).finish({ message: 'slow summary failed' }, 500);
   await changed;
+  assert.match(t.elements.get('#ot-content').innerHTML, /READY/);
+  assert.match(t.elements.get('#ot-sync').innerHTML, /slow summary failed/);
   const rendered = t.elements.get('#ot-content').innerHTML;
   oldRecords.finish({ items: [{ id: 'stale', pointId: 'old', note: 'STALE RECORD', kind: 'observation' }], total: 1 });
   await tick();
   assert.equal(t.elements.get('#ot-content').innerHTML, rendered, 'late records cannot mutate the newer filtered list');
+}
+
+const point = id => ({ id, unit: '1', tag: id.toUpperCase(), name: id, revision: 1 });
+const rows = (...ids) => ({ summary: { recordCount: 0 }, byPoint: ids.map(id => ({ point: point(id), summary: { recordCount: 0, intervals: [] } })) });
+{
+  const t = setup({ realCore: true });
+  t.box.BTOvertemperatureSeed = { getSnapshot: () => ({ points: [point('seed')], configs: [], records: [] }) };
+  await tick();
+  await t.click('tab', 'points');
+  const refresh = t.box.BTOvertemperature.refresh();
+  await tick();
+  const remote = t.calls.filter(c => c.url.includes('/points')).at(-1);
+  assert.notEqual(remote, t.calls.find(c => c.url.includes('/points')));
+  t.calls.find(c => c.url.includes('/summary')).finish({}, 404);
+  assert.equal(await Promise.race([refresh.then(() => true), tick().then(() => false)]), true, 'seed fallback does not wait for obsolete remote page');
+  const rendered = t.elements.get('#ot-content').innerHTML;
+  assert.match(rendered, /SEED/);
+  remote.finish({ items: [point('obsolete')], total: 1 });
+  await tick();
+  assert.equal(t.elements.get('#ot-content').innerHTML, rendered);
+}
+
+const params = call => new URLSearchParams(call.url.split('?')[1]);
+for (const tab of ['points', 'records']) {
+  const t = setup();
+  await tick();
+  const options = t.calls.find(c => c.url.includes('/points'));
+  t.calls.find(c => c.url.includes('/summary')).finish(rows('p'));
+  await tick();
+  assert.match(t.elements.get('#ot-content').innerHTML, /测点超温时长排行/, 'slow options do not block analysis');
+  await t.click('tab', tab);
+  await tick();
+  const page = i => ({ items: [tab === 'points' ? point('p' + i) : { id: String(i), pointId: 'p', note: 'page ' + i }], total: 600, nextCursor: 'c' + (i + 1) });
+  t.calls.at(-1).finish(page(0));
+  await tick();
+  assert.match(t.elements.get('#ot-content').innerHTML, /第 1 页/);
+  options.finish({ message: 'option failure' }, 500);
+  await tick();
+  assert.match(t.elements.get('#ot-option-status').innerHTML, /option failure/);
+  for (let i = 1; i <= 10; ++i) {
+    const next = t.click('next');
+    await tick();
+    assert.equal(t.calls.length, i + 3, 'each click issues just one request');
+    const call = t.calls.at(-1);
+    assert.ok(call.url.includes('/' + tab + '?'));
+    assert.equal(params(call).get('cursor'), 'c' + i);
+    call.finish(page(i));
+    await next;
+  }
+  assert.match(t.elements.get('#ot-content').innerHTML, /第 11 页/);
+  assert.equal(t.calls.filter(c => c.url.includes('/summary')).length, 1, 'ten successive pages add zero summaries');
+  const back = t.click('prev');
+  await tick();
+  assert.equal(params(t.calls.at(-1)).get('cursor'), 'c9');
+  t.calls.at(-1).finish(page(9));
+  await back;
+}
+
+{
+  const t = setup();
+  t.box.switchView = () => {};
+  t.box.BTOvertemperature.openForTube('tube-a');
+  await tick();
+  const data = { ...rows('p', 'q'), tubeEvidence: { summary: {}, points: [] } };
+  t.calls.find(c => c.url.includes('/points')).finish({ items: [point('p')], total: 2, nextCursor: 'more' });
+  t.calls.find(c => c.url.includes('/summary')).finish(data);
+  await tick();
+  t.filter({ q: 'xyz', sys: 'GGRQ', from: '1', to: '3' });
+  await tick();
+  assert.equal(params(t.calls.at(-1)).get('tubeCode'), 'tube-a');
+  t.calls.at(-1).finish(data);
+  await tick();
+  await t.click('tab', 'records');
+  await tick();
+  const recordQuery = params(t.calls.at(-1));
+  assert.equal(recordQuery.get('pointId'), 'p,q', 'full keyword matches precede tube filtering and include unloaded options');
+  assert.equal(recordQuery.get('tubeCode'), null);
+  assert.equal(recordQuery.get('sys'), 'GGRQ');
+  assert.equal(recordQuery.get('from'), '1');
+  assert.equal(recordQuery.get('to'), '3');
+  assert.equal(recordQuery.get('includeVoid'), 'true');
+  t.calls.at(-1).finish({ items: [], total: 0 });
+  await tick();
+  t.filter({ q: 'none' });
+  await tick();
+  const empty = t.calls.at(-1);
+  empty.finish({ ...data, byPoint: [] });
+  await tick();
+  assert.equal(t.calls.at(-1), empty, 'no matches must not query all records');
+  t.filter({ q: 'too many' });
+  await tick();
+  t.calls.at(-1).finish({ ...data, byPoint: Array(101).fill(data.byPoint[0]) });
+  await tick();
+  assert.match(t.elements.get('#ot-sync').innerHTML, /超过 100/);
+}
+
+{
+  const t = setup({ realCore: true });
+  t.box.BTOvertemperatureSeed = { getSnapshot: () => ({ points: [point('seed')], configs: [], records: [] }) };
+  await tick();
+  const oldOptions = t.calls.find(c => c.url.includes('/points'));
+  t.calls.find(c => c.url.includes('/summary')).finish(rows('remote'));
+  await tick();
+  const manual = t.click('refresh');
+  await tick();
+  const fresh = t.calls.slice(2);
+  fresh.find(c => c.url.includes('/summary')).finish(rows());
+  await tick();
+  assert.doesNotMatch(t.elements.get('#ot-sync').innerHTML, /预置基线/);
+  fresh.find(c => c.url.includes('/points')).finish({ items: [], total: 0 });
+  await manual;
+  assert.match(t.elements.get('#ot-sync').innerHTML, /预置基线[\s\S]*同步基线到共享库/);
+  oldOptions.finish({ items: [point('obsolete')], total: 99 });
+  await tick();
+  assert.doesNotMatch(t.elements.get('#ot-option-status').innerHTML, /99/);
+  await t.click('tab', 'points');
+  await tick();
+  assert.equal(t.calls.length, 4, 'seed list is local');
+  assert.match(t.elements.get('#ot-content').innerHTML, /SEED/);
+  await t.click('tab', 'analysis');
+  const write = t.click('syncIplat');
+  assert.match(t.calls.at(-1).url, /sync-iplat/);
+  t.calls.at(-1).finish({ createdPoints: 1 });
+  await tick();
+  assert.match(t.calls.at(-2).url, /points/);
+  assert.match(t.calls.at(-1).url, /summary/);
+  t.calls.at(-2).finish({ items: [point('real')], total: 1 });
+  t.calls.at(-1).finish(rows('real'));
+  await write;
+  assert.doesNotMatch(t.elements.get('#ot-filters').innerHTML, /SEED/);
+  assert.match(t.elements.get('#ot-filters').innerHTML, /REAL/);
+  const update = t.click('unit', '2');
+  await tick();
+  assert.equal(params(t.calls.at(-1)).get('unit'), '2');
+  t.calls.at(-1).finish(rows());
+  await update;
+  assert.doesNotMatch(t.elements.get('#ot-sync').innerHTML, /预置基线/, 'empty filtered result does not imply empty database');
+  const error = t.click('refresh');
+  await tick();
+  t.calls.at(-2).finish({ items: [], total: 0 });
+  t.calls.at(-1).finish({ message: 'summary failure' }, 500);
+  await error;
+  assert.match(t.elements.get('#ot-sync').innerHTML, /summary failure/);
+  assert.doesNotMatch(t.elements.get('#ot-sync').innerHTML, /预置基线/);
+}
+
+{
+  const t = setup({ realCore: true });
+  const start = Date.parse('2026-01-01T00:00:00+08:00');
+  const configs = ['GGRQ', 'DGRQ'].map((sys, i) => ({ id: sys, pointId: 'p', effectiveFrom: start + (i - 1) * 1000, regions: [{ sys }] }));
+  const obs = (note, time, configId) => ({ id: note, note, kind: 'observation', pointId: 'p', configId, startAt: start + time, endAt: null, status: 'active' });
+  const records = [obs('before', -1000, 'GGRQ'), obs('wrong-region', 0, 'DGRQ'), obs('in-range', -500, 'GGRQ')];
+  t.box.BTOvertemperatureSeed = { getSnapshot: () => ({ points: [point('p')], configs, records }) };
+  t.filter({ sys: 'GGRQ', from: '2025-12-31T23:59:59.500+08:00' });
+  await tick();
+  t.calls.find(c => c.url.includes('/summary')).finish({}, 404);
+  await tick();
+  t.calls.find(c => c.url.includes('/points')).finish({ items: [point('obsolete')], total: 500 });
+  await t.click('tab', 'records');
+  await tick();
+  const html = t.elements.get('#ot-content').innerHTML;
+  assert.match(html, /in-range/);
+  assert.doesNotMatch(html, /before|wrong-region/);
+  assert.doesNotMatch(t.elements.get('#ot-option-status').innerHTML, /500/);
+  assert.doesNotMatch(t.elements.get('#ot-sync').innerHTML, /同步基线到共享库/, 'offline is not confirmed empty');
 }
 
 {

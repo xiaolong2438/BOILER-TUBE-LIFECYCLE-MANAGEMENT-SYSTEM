@@ -226,24 +226,38 @@ async function readCurrentCloudSnapshot(key) {
   // 忽略本页并发写入完成前发出的旧GET，避免旧响应被误当成服务端删除。
   for(let attempt = 0; attempt < 3; attempt++) {
     const revision = cloudRevisions.get(key);
-    const remote = await cloudStorageRequest(key);
+    const remote = await cloudStorageRequest(key, 'GET', undefined, readCloudBaseline(key));
     if(revision === cloudRevisions.get(key)) return remote ? { ...remote, localReadRevision: revision } : null;
   }
   return null;
 }
 let currentAuthSession = null;
 function cloudStorageEnabled() { return location.protocol.startsWith('http') && location.host && location.origin !== 'null'; }
-async function cloudStorageRequest(key, method = 'GET', value) {
+async function cloudStorageRequest(key, method = 'GET', value, baseline = null) {
   if(!cloudStorageEnabled()) return null;
   try {
-    const response = await fetch(`${CLOUD_STORAGE_ENDPOINT}/${encodeURIComponent(key)}`, {
+    const version = baseline?.updatedAt;
+    const conditional = method === 'GET' && validCloudVersion(version);
+    const query = conditional ? '?ifUpdatedAt=' + encodeURIComponent(version) : '';
+    const response = await fetch(`${CLOUD_STORAGE_ENDPOINT}/${encodeURIComponent(key)}${query}`, {
       method,
+      priority: key === 'boiler_user_db' ? 'high' : 'auto',
       headers: method === 'GET' ? undefined : { 'Content-Type': 'application/json' },
       body: method === 'GET' ? undefined : JSON.stringify({ value })
     });
     if(response.status === 404) return { found: false };
     if(!response.ok) return null;
-    return await response.json();
+    const payload = await response.json().catch(() => null);
+    if(method !== 'GET') return payload;
+    // 只复用请求发出时确认的远端副本。本机可能已离线编辑，仍须走合并和冲突检查。
+    if(conditional && payload?.notModified === true && payload.found === true && payload.key === key &&
+      payload.updatedAt === version && !Object.hasOwn(payload, 'value')) {
+      return { found: true, key, updatedAt: version, value: JSON.parse(JSON.stringify(baseline.value)) };
+    }
+    if(payload && !payload.notModified && (payload.key === undefined || payload.key === key) &&
+      (payload.found === false || (payload.found === true && Object.hasOwn(payload, 'value')))) return payload;
+    // 无法验证的轻量响应仅重试一次完整读，不能把未知状态当成删除。
+    return conditional ? cloudStorageRequest(key) : null;
   } catch {
     return null;
   }
@@ -547,22 +561,102 @@ function queueCloudStorageSave(key, value) {
   if(prev) clearTimeout(prev);
   cloudSaveTimers.set(key, setTimeout(() => { flushCloudStorageSave(key); }, 250));
 }
-async function bootstrapCloudStorage() {
-  if(!cloudStorageEnabled()) return;
-  let [remoteUserDB, remoteMaterialLibrary, remoteDrawingMeta] = await Promise.all([
-    readCurrentCloudSnapshot('boiler_user_db'),
-    readCurrentCloudSnapshot('boiler_material_library'),
-    readCurrentCloudSnapshot(DESIGN_DRAWINGS_META_KEY)
-  ]);
-  // 并行读取等待期间可能有保存 ACK；消费前再核对，不能把已确认新增当成云端删除。
-  for(let attempt = 0; remoteUserDB && remoteUserDB.localReadRevision !== cloudRevisions.get('boiler_user_db') && attempt < 3; attempt++) {
-    remoteUserDB = await readCurrentCloudSnapshot('boiler_user_db');
+// 控制台 console.table(BTReadTimings())。只输出固定路由分类和耗时，不采集参数、键名和响应。
+window.BTReadTimings = function () {
+  const rows = [];
+  const round = value => Math.round(value * 10) / 10;
+  for(const entry of window.performance?.getEntriesByType?.('resource') || []) {
+    const url = new URL(entry.name);
+    if(url.origin !== location.origin || !url.pathname.startsWith('/api/')) continue;
+    const route = url.pathname.match(/^\/api\/(bootstrap|auth\/session|temperature\/(?:points|records|summary|history)|llm\/status|drawing-probes|storage)(?:\/|$)/)?.[1] || 'other';
+    const row = { route, startMs: round(entry.startTime), elapsedMs: round(entry.duration) };
+    if(entry.responseStart && entry.requestStart) {
+      row.beforeRequestMs = round(entry.requestStart - entry.startTime);
+      row.ttfbMs = round(entry.responseStart - entry.requestStart);
+      row.downloadMs = round(entry.responseEnd - entry.responseStart);
+    }
+    for(const item of entry.serverTiming || []) {
+      if(['auth', 'handler', 'total', 'db', 'compute'].includes(item.name)) row[item.name + 'Ms'] = round(item.duration);
+    }
+    rows.push(row);
   }
-  if(remoteUserDB && remoteUserDB.localReadRevision !== cloudRevisions.get('boiler_user_db')) remoteUserDB = null;
-  let changed = false;
-  let conflictNotice = '';
-  const localRaw = localStorage.getItem('boiler_user_db') || '';
-  if(remoteUserDB) {
+  return rows;
+};
+function validCloudVersion(version) {
+  return typeof version === 'string' && /^\d{4}-\d{2}-\d{2}(?:T\d\d:\d\d:\d\d(?:\.\d{3})?Z| \d\d:\d\d:\d\d)$/.test(version) && parseCloudTime(version);
+}
+function prepareCloudStartup() {
+  if(!cloudStorageEnabled()) return null;
+  // 冷启动直接并行下载，不在首份数据之前串行等待版本查询。
+  for(const key of CLOUD_CONFLICT_KEYS) {
+    const baseline = readCloudBaseline(key);
+    if(!baseline || (baseline.updatedAt !== null && !validCloudVersion(baseline.updatedAt))) return null;
+  }
+  return fetch('/api/bootstrap', { priority: 'high', cache: 'no-store' }).then(async response => {
+    if(response.status === 401) return { unauthorized: true };
+    if(!response.ok) return null;
+    const { session, versions } = await response.json();
+    if(session?.authenticated !== true || !session.username || !versions) return null;
+    for(const key of [...CLOUD_CONFLICT_KEYS, DESIGN_DRAWINGS_KEY]) {
+      if(versions[key] !== null && !validCloudVersion(versions[key])) return null;
+    }
+    return { session, versions };
+  }).catch(() => null);
+}
+// 已确认副本、本机缓存及内存逐字一致时跳过合并，仍要拦截重复身份。
+function acceptUnchangedBaseline(key, baseline) {
+  const value = baseline.value;
+  const raw = JSON.stringify(value);
+  if(cloudMergeConflicts.has(key) || localStorage.getItem('boiler_cloud_conflict:' + key) || localStorage.getItem(key) !== raw) return false;
+  const unique = (rows, identity) => new Set(rows.map(identity)).size === rows.length;
+  if(key === 'boiler_user_db') {
+    if(JSON.stringify(userDB) !== raw || !unique(value.events, cloudEventKey) || !unique(value.replacements, cloudReplacementKey)) return false;
+  } else if(key === DESIGN_DRAWINGS_META_KEY) {
+    if(legacyLocalDrawings || JSON.stringify(designDrawings) !== raw || !unique(value, row => row.id)) return false;
+  } else if(!unique(value, materialKey)) return false;
+  cloudRevisions.set(key, baseline.updatedAt);
+  if(key === DESIGN_DRAWINGS_META_KEY) {
+    drawingRepairPending = true;
+    startPendingDrawingRepair();
+  }
+  return true;
+}
+async function bootstrapCloudStorage(startup = null) {
+  if(!cloudStorageEnabled()) return;
+  const epochs = startup && new Map(cloudWriteEpochs);
+  const cancelled = key => startup && epochs.get(key) !== cloudWriteEpochs.get(key);
+  async function initialSnapshot(key) {
+    if(!startup) return readCurrentCloudSnapshot(key);
+    const revision = cloudRevisions.get(key);
+    const baseline = readCloudBaseline(key);
+    const result = await startup;
+    if(cancelled(key) || result?.unauthorized) return null;
+    if(!result || revision !== cloudRevisions.get(key) || baseline !== readCloudBaseline(key)) return readCurrentCloudSnapshot(key);
+    const version = result.versions[key];
+    const noLegacy = key !== DESIGN_DRAWINGS_META_KEY || version !== null || result.versions[DESIGN_DRAWINGS_KEY] === null;
+    if(baseline && baseline.updatedAt === version && noLegacy) {
+      const empty = key === 'boiler_user_db' ? { events: [], replacements: [] } : [];
+      if((version || cloudValuesEqual(baseline.value, empty)) && acceptUnchangedBaseline(key, baseline)) return null;
+      if(version) return { found: true, key, updatedAt: version, value: JSON.parse(JSON.stringify(baseline.value)), localReadRevision: revision };
+    }
+    if(version === null) return { found: false, noLegacy, localReadRevision: revision };
+    return readCurrentCloudSnapshot(key);
+  }
+  // 各键独立消费，慢材料、旧图纸下载及迁移均不阻塞检测记录和风险视图。
+  async function syncRecords(key, apply) {
+    for(let attempt = 0; attempt < 3; attempt++) {
+      const snapshot = await (attempt ? readCurrentCloudSnapshot(key) : initialSnapshot(key));
+      if(!snapshot || cancelled(key)) return;
+      // 从读函数返回到实际消费间仍可能收到本页写入 ACK。
+      if(snapshot.localReadRevision !== cloudRevisions.get(key)) continue;
+      apply(snapshot);
+      return;
+    }
+  }
+  function applyUserDB(remoteUserDB) {
+    let changed = false;
+    let conflictNotice = '';
+    const localRaw = localStorage.getItem('boiler_user_db') || '';
     const remoteValue = remoteUserDB.found ? remoteUserDB.value : { events: [], replacements: [] };
     const localDB = safeParseJson(localRaw, null);
     const localCacheUsable = validCloudValue('boiler_user_db', localDB);
@@ -605,12 +699,16 @@ async function bootstrapCloudStorage() {
         }
       }
     }
+    if(changed) invalidateTubeViews();
+    if(conflictNotice) {
+      showToast(conflictNotice, 'warn', 9000);
+      try {
+        window.BTMaintenanceLog?.hook?.('system', { summary: conflictNotice });
+      } catch(err) { /* 留痕失败不影响主流程 */ }
+    }
   }
-  for(let attempt = 0; remoteMaterialLibrary && remoteMaterialLibrary.localReadRevision !== cloudRevisions.get('boiler_material_library') && attempt < 3; attempt++) {
-    remoteMaterialLibrary = await readCurrentCloudSnapshot('boiler_material_library');
-  }
-  if(remoteMaterialLibrary && remoteMaterialLibrary.localReadRevision !== cloudRevisions.get('boiler_material_library')) remoteMaterialLibrary = null;
-  if(remoteMaterialLibrary) {
+  function applyMaterials(remoteMaterialLibrary) {
+    let changed = false;
     const localMatRaw = localStorage.getItem('boiler_material_library') || '';
     const localValue = safeParseJson(localMatRaw, null);
     const remoteValue = remoteMaterialLibrary.found ? remoteMaterialLibrary.value : [];
@@ -643,25 +741,26 @@ async function bootstrapCloudStorage() {
         }
       }
     }
+    if(changed) invalidateTubeViews();
   }
-  /* 旧格式图纸键仅在元数据键不存在时读取一次，避免每次启动下载数 MB base64 */
-  const remoteLegacyDrawings = remoteDrawingMeta?.found === false
-    ? await cloudStorageRequest(DESIGN_DRAWINGS_KEY)
-    : null;
-  for(let attempt = 0; remoteDrawingMeta && remoteDrawingMeta.localReadRevision !== cloudRevisions.get(DESIGN_DRAWINGS_META_KEY) && attempt < 3; attempt++) {
-    remoteDrawingMeta = await readCurrentCloudSnapshot(DESIGN_DRAWINGS_META_KEY);
+  async function syncDrawings() {
+    for(let attempt = 0; attempt < 3; attempt++) {
+      const remoteDrawingMeta = await (attempt ? readCurrentCloudSnapshot(DESIGN_DRAWINGS_META_KEY) : initialSnapshot(DESIGN_DRAWINGS_META_KEY));
+      if(!remoteDrawingMeta || cancelled(DESIGN_DRAWINGS_META_KEY)) return;
+      // 仅元数据缺失时下载旧格式。等候大文件期间若元数据已写入，重新核对，丢弃旧源。
+      const remoteLegacyDrawings = remoteDrawingMeta.found === false && !remoteDrawingMeta.noLegacy
+        ? await cloudStorageRequest(DESIGN_DRAWINGS_KEY) : null;
+      if(cancelled(DESIGN_DRAWINGS_META_KEY)) return;
+      if(remoteDrawingMeta.localReadRevision !== cloudRevisions.get(DESIGN_DRAWINGS_META_KEY)) continue;
+      await syncDesignDrawingsFromCloud(remoteDrawingMeta, remoteLegacyDrawings);
+      return;
+    }
   }
-  if(remoteDrawingMeta && remoteDrawingMeta.localReadRevision !== cloudRevisions.get(DESIGN_DRAWINGS_META_KEY)) remoteDrawingMeta = null;
-  await syncDesignDrawingsFromCloud(remoteDrawingMeta, remoteLegacyDrawings);
-  if(changed) invalidateTubeViews();
-  if(conflictNotice) {
-    showToast(conflictNotice, 'warn', 9000);
-    try {
-      if(window.BTMaintenanceLog && typeof window.BTMaintenanceLog.hook === 'function') {
-        window.BTMaintenanceLog.hook('system', { summary: conflictNotice });
-      }
-    } catch(err) { /* 留痕失败不影响主流程 */ }
-  }
+  await Promise.all([
+    syncRecords('boiler_user_db', applyUserDB),
+    syncRecords('boiler_material_library', applyMaterials),
+    syncDrawings()
+  ]);
 }
 /* 图纸元数据按共同基线合并；同字段或删改冲突停写。
    旧格式内容先校验并按缺失条件上传，全部成功且元数据确认后才清理旧缓存。 */
@@ -782,26 +881,33 @@ async function syncDesignDrawingsFromCloud(remoteMeta, remoteLegacy) {
     if(migrated.length) parts.push('旧格式迁移 ' + migrated.length + ' 张');
     showToast('受热面图纸已按共同基线同步：' + parts.join('，') + '，共 ' + designDrawings.length + ' 张。', 'ok', 8000);
   }
-  /* 后台静默补传：只针对本机已有原图/缩略图缓存、而云端确实缺失（404）的当前图纸条目。 */
-  if(typeof repairLocalDrawingAssets === 'function') repairLocalDrawingAssets().catch(() => null);
+  drawingRepairPending = true;
+  startPendingDrawingRepair();
 }
-async function loadAuthSession() {
+// 只在元数据成功合并且可写会话已确认时消费一次，避免先扫描过期列表再重复补传。
+let drawingRepairPending = false;
+function startPendingDrawingRepair() {
+  if(!drawingRepairPending || typeof repairLocalDrawingAssets !== 'function' || !canRepairCloudDrawings()) return;
+  drawingRepairPending = false;
+  repairLocalDrawingAssets().catch(() => null);
+}
+async function loadAuthSession(startup = null) {
   if(!cloudStorageEnabled()) return;
   try {
-    const response = await fetch('/api/auth/session');
-    if(response.status === 401) {
+    const result = startup && await startup;
+    const response = result ? null : await fetch('/api/auth/session');
+    if(result?.unauthorized || response?.status === 401) {
       location.href = '/login';
       return;
     }
-    if(!response.ok) return;
-    const session = await response.json();
+    if(response && !response.ok) return;
+    const session = result?.session || await response.json();
     currentAuthSession = session;
     const userEl = document.getElementById('auth-user');
     if(userEl && session.username) userEl.textContent = `账号：${session.username}${session.role === 'admin' ? '（管理员）' : ''}`;
     const resetTab = document.getElementById('password-tab-reset');
     if(resetTab) resetTab.hidden = session.role !== 'admin';
-    /* 若 bootstrapCloudStorage 先于 loadAuthSession 完成，拿到可写会话后再触发一次静默补传 */
-    if(typeof repairLocalDrawingAssets === 'function') repairLocalDrawingAssets().catch(() => null);
+    startPendingDrawingRepair();
   } catch {
     currentAuthSession = null;
     const userEl = document.getElementById('auth-user');
@@ -1061,6 +1167,14 @@ function closeDmSysPanel() {
   document.getElementById('dm-sys-trigger')?.setAttribute('aria-expanded', 'false');
 }
 /* 编码查询：大小写不敏感的包含匹配，事件旧码/新码任一命中即保留该行 */
+let dmSearchRenderTimer = 0;
+function scheduleDataManagerRender() {
+  if(dmSearchRenderTimer) clearTimeout(dmSearchRenderTimer);
+  dmSearchRenderTimer = setTimeout(() => {
+    dmSearchRenderTimer = 0;
+    renderDataManagerTables();
+  }, 220);
+}
 function getDmCodeQuery() {
   return String(document.getElementById('dm-code-search')?.value || '').trim().toUpperCase();
 }
@@ -2754,10 +2868,28 @@ function collectDashboardTasks(limit = 4) {
       detail: `${warning.label} · 实测 ${current.val}mm${Number.isFinite(warning.margin) ? ` · 裕量 ${warning.margin.toFixed(2)}mm` : ''}`
     });
   });
-  const overdue = buildMaintenanceOverdueRows(year, dashboardUnit)
-    .filter(row => !seenCodes.has(row.code) && (row.priority === 'P1' || row.priority === 'P2' || row.priority === 'P3'));
-  const overdueCount = overdue.length;
-  overdue.slice(0, Math.max(0, limit - tasks.length)).forEach(row => {
+  // 换管先占名额，再从完整检查口径中取剩余名额。全量计数不受卡片上限影响。
+  const slots = Math.max(0, limit - tasks.length);
+  const inspections = maintenanceInspectionIndex(year, dashboardUnit);
+  const overdue = [];
+  let overdueCount = 0;
+  const missing = classifyInspectionAging(999, false);
+  for(const row of getGeneratedTubeLedgerRows(dashboardUnit)) {
+    if(seenCodes.has(row.code)) continue;
+    const latest = inspections.get(row.positionKey ?? tubePositionKey(row.code));
+    const yearsSince = latest ? yearsSinceDate(latest.date, year) : null;
+    const { priority } = latest ? classifyInspectionAging(yearsSince ?? 999, true) : missing;
+    if(priority !== 'P1' && priority !== 'P2' && priority !== 'P3') continue;
+    overdueCount++;
+    if(!slots) continue;
+    const candidate = { code: row.code, sys: row.sys, priority, hasRecord: Boolean(latest), yearsSince, yearsSort: latest ? yearsSince : 999 };
+    let index = overdue.length;
+    while(index && compareMaintenanceOrder(candidate, overdue[index - 1]) < 0) index--;
+    if(index >= slots) continue;
+    overdue.splice(index, 0, candidate);
+    if(overdue.length > slots) overdue.pop();
+  }
+  overdue.forEach(row => {
     tasks.push({
       code: row.code,
       boiler: getCodeBoiler(row.code) || '1',
@@ -4095,26 +4227,32 @@ function matrixRowRangeText(m) {
   return `${posText}${pos2Text}${spaceText} · ${m.dirs.join('/')}1~${m.tMax}${m.fieldDirs ? (m.fieldTMax ? `；现场${m.fieldDirs.join('/')}1~${m.fieldTMax}（F↔B镜像归一）` : '；现场F/B管位总数待核') : ''}`;
 }
 function getGeneratedTubeLedgerRows(boiler = 'all') {
+  const cache = typeof getTubeDataCache === 'function' ? getTubeDataCache() : null;
+  const key = `ledger:${boiler}`;
+  if(cache?.derived.has(key)) return cache.derived.get(key);
+  // 全厂和单炉共用矩阵行。先合并矩阵，再按原录入顺序补本地管位，保留原有去重和炉号口径。
   const boilers = boiler === 'all' ? ['1', '2'] : [String(boiler)];
-  const rows = [];
-  boilers.forEach(boilerId => {
-    matrix.forEach(item => {
-      matrixExpandCodes(item, boilerId).forEach(entry => {
-        rows.push({
-          code: entry.code,
-          boiler: boilerId,
-          sys: item.sys,
-          label: CODE_SYSTEMS.find(sys => sys.sys === item.sys)?.label || item.name,
-          surface: item.name,
-          location: entry.loc,
-          spec: item.spec,
-          material: item.mat,
-          badge: item.badge
-        });
-      });
-    });
-  });
-  const byCode = new Map(rows.map(row => [tubePositionKey(row.code), row]));
+  const byCode = new Map();
+  for(const boilerId of boilers) {
+    const baseKey = `ledger-matrix:${boilerId}`;
+    let base = cache?.derived.get(baseKey);
+    if(!base) {
+      base = new Map();
+      for(const item of matrix) {
+        const label = CODE_SYSTEMS.find(sys => sys.sys === item.sys)?.label || item.name;
+        for(const entry of matrixExpandCodes(item, boilerId)) {
+          const position = tubePositionKey(entry.code);
+          const row = { code: entry.code, boiler: boilerId, sys: item.sys, label, surface: item.name,
+            location: entry.loc, spec: item.spec, material: item.mat, badge: item.badge };
+          // 索引不进入导出、助手快照或检修明细的字段。
+          Object.defineProperty(row, 'positionKey', { value: position });
+          base.set(position, row);
+        }
+      }
+      cache?.derived.set(baseKey, base);
+    }
+    for(const [position, row] of base) byCode.set(position, row);
+  }
   userDB.events.forEach(event => {
     const code = normalizedTubeCode(event.code);
     const position = tubePositionKey(code);
@@ -4133,7 +4271,9 @@ function getGeneratedTubeLedgerRows(boiler = 'all') {
       badge: comp?.badge || 'badge-rh'
     });
   });
-  return [...byCode.values()];
+  const rows = [...byCode.values()];
+  cache?.derived.set(key, rows);
+  return rows;
 }
 function tubeLocationText(code) {
   const parsed = parseTubeCode(code);
@@ -4151,19 +4291,38 @@ function tubeLocationText(code) {
   ].filter(Boolean);
   return parts.join(' · ');
 }
+function maintenanceInspectionIndex(year, boiler, options = {}) {
+  const key = JSON.stringify(['inspection-index', year, boiler, Boolean(options.localInspectionsOnly), new Date().toDateString()]);
+  return cachedTubeData(key, () => collectTubeInspectionRecords(boiler, options));
+}
+function compareMaintenanceOrder(a, b) {
+  return b.yearsSort - a.yearsSort || maintenanceSystemPriority(a.sys) - maintenanceSystemPriority(b.sys) || a.code.localeCompare(b.code);
+}
 function getDashboardInspectionCoverage(unit = dashboardUnit) {
   const year = Number(document.getElementById('maintenanceCycleStart')?.value) || new Date().getFullYear();
   return cachedTubeData(`inspection-coverage:${unit}:${year}`, () => {
+    const inspections = maintenanceInspectionIndex(year, unit, { localInspectionsOnly: true });
     const grouped = new Map();
     let seen = 0;
-    const rows = buildMaintenanceOverdueRows(year, unit, { localInspectionsOnly: true });
-    for (const row of rows) {
-      if (!grouped.has(row.sys)) grouped.set(row.sys, { sys: row.sys, label: row.label, total: 0, seen: 0, gaps: 0 });
-      const surface = grouped.get(row.sys);
+    const rows = getGeneratedTubeLedgerRows(unit);
+    for(const row of rows) {
+      const latest = inspections.get(row.positionKey ?? tubePositionKey(row.code));
+      let surface = grouped.get(row.sys);
+      if(!surface) {
+        surface = { sys: row.sys, total: 0, seen: 0, gaps: 0, first: null };
+        grouped.set(row.sys, surface);
+      }
       surface.total++;
-      if (row.hasRecord) { surface.seen++; seen++; } else surface.gaps++;
+      if(latest) { surface.seen++; seen++; } else surface.gaps++;
+      // 保留原先按超期清单首次出现的系统顺序和标签，只排序每个系统的首行。
+      if(!latest || !surface.gaps) {
+        const candidate = { code: row.code, sys: row.sys, label: row.label, yearsSort: latest ? yearsSinceDate(latest.date, year) : 999 };
+        if(!surface.first || compareMaintenanceOrder(candidate, surface.first) < 0) surface.first = candidate;
+      }
     }
-    return { total: rows.length, seen, gaps: rows.length - seen, bySurface: [...grouped.values()] };
+    const bySurface = [...grouped.values()].sort((a, b) => compareMaintenanceOrder(a.first, b.first))
+      .map(({ sys, first, total, seen, gaps }) => ({ sys, label: first.label, total, seen, gaps }));
+    return { total: rows.length, seen, gaps: rows.length - seen, bySurface };
   });
 }
 function openDashboardMaintenance(sys = 'all', unit = dashboardUnit) {
@@ -4174,8 +4333,8 @@ function openDashboardMaintenance(sys = 'all', unit = dashboardUnit) {
   read('maintenanceOverdueThreshold').value = 'never';
   read('maintenanceLocalChecks').checked = true;
   read('maintenance-detail').open = true;
+  viewLifecycle['maintenance-plan'].dirty = true;
   switchView('maintenance-plan');
-  renderMaintenancePlan();
   read('maintenance-detail').scrollIntoView({ block: 'start' });
 }
 function maintenanceEvidenceOptions() {
@@ -4228,12 +4387,14 @@ function buildMaintenanceOverdueRows(asOfYear, boiler = 'all', options = {}) {
   const cache = typeof getTubeDataCache === 'function' ? getTubeDataCache() : null;
   const cacheKey = JSON.stringify(['overdue', asOfYear, boiler, Boolean(options.localInspectionsOnly), new Date().toDateString()]);
   if(cache?.derived.has(cacheKey)) return cache.derived.get(cacheKey);
-  const inspectionMap = collectTubeInspectionRecords(boiler, options);
+  const inspectionMap = cache ? maintenanceInspectionIndex(asOfYear, boiler, options) : collectTubeInspectionRecords(boiler, options);
+  const missing = classifyInspectionAging(999, false);
+  const missingActions = new Map();
   const rows = getGeneratedTubeLedgerRows(boiler).map(row => {
-    const latest = inspectionMap.get(tubePositionKey(row.code));
+    const latest = inspectionMap.get(row.positionKey ?? tubePositionKey(row.code));
     const years = latest ? yearsSinceDate(latest.date, asOfYear) : null;
-    const aging = classifyInspectionAging(years ?? 999, Boolean(latest));
-    return {
+    const aging = latest ? classifyInspectionAging(years ?? 999, true) : missing;
+    const detail = {
       ...row,
       hasRecord: Boolean(latest),
       lastDate: latest?.date || '',
@@ -4246,20 +4407,24 @@ function buildMaintenanceOverdueRows(asOfYear, boiler = 'all', options = {}) {
       threshold: aging.threshold,
       className: aging.className
     };
-  }).map(row => ({ ...row, action: maintenanceOverdueAction(row) }))
-    .sort((a, b) => b.yearsSort - a.yearsSort || maintenanceSystemPriority(a.sys) - maintenanceSystemPriority(b.sys) || a.code.localeCompare(b.code));
+    if(!latest && !missingActions.has(row.sys)) missingActions.set(row.sys, maintenanceOverdueAction(detail));
+    detail.action = latest ? maintenanceOverdueAction(detail) : missingActions.get(row.sys);
+    return detail;
+  }).sort((a, b) => b.yearsSort - a.yearsSort || maintenanceSystemPriority(a.sys) - maintenanceSystemPriority(b.sys) || a.code.localeCompare(b.code));
   if(cache) cache.derived.set(cacheKey, rows);
   return rows;
 }
 function getOverdueStats(rows) {
-  return {
-    noRecord: rows.filter(row => !row.hasRecord).length,
-    over12: rows.filter(row => !row.hasRecord || (row.yearsSince ?? 0) >= 12).length,
-    over10: rows.filter(row => !row.hasRecord || (row.yearsSince ?? 0) >= 10).length,
-    over8: rows.filter(row => !row.hasRecord || (row.yearsSince ?? 0) >= 8).length,
-    over6: rows.filter(row => !row.hasRecord || (row.yearsSince ?? 0) >= 6).length,
-    total: rows.length
-  };
+  const stats = { noRecord: 0, over12: 0, over10: 0, over8: 0, over6: 0, total: rows.length };
+  for(const row of rows) {
+    if(!row.hasRecord) stats.noRecord++;
+    const years = row.hasRecord ? (row.yearsSince ?? 0) : 999;
+    if(years >= 12) stats.over12++;
+    if(years >= 10) stats.over10++;
+    if(years >= 8) stats.over8++;
+    if(years >= 6) stats.over6++;
+  }
+  return stats;
 }
 function filterMaintenanceOverdueRows(rows, threshold, surface = 'all') {
   const surfaceRows = surface === 'all' ? rows : rows.filter(row => row.sys === surface);
@@ -4318,22 +4483,24 @@ function renderMaintenancePlan() {
   const boilerText = boiler === 'all' ? '1号炉 / 2号炉' : `${boiler}号炉`;
   const surfaceText = surfaceFilter === 'all' ? '全部受热面' : `${surfaceFilter} · ${CODE_SYSTEMS.find(item => item.sys === surfaceFilter)?.label || ''}`;
   const evidence = maintenanceEvidenceOptions();
-  const overdueRows = buildMaintenanceOverdueRows(startYear, boiler, evidence);
-  const overdueStats = getOverdueStats(overdueRows);
-  window.BTWorkloadViz?.renderHeatmap(overdueRows, { boiler, startYear, surface: surfaceFilter, ...evidence });
+  // 每次数据修订只保留当前视图的渲染状态。阈值仅影响明细与摘要，受热面另影响热图。
+  const state = cachedTubeData('maintenance-render', () => ({}));
+  const planKey = JSON.stringify([startYear, boiler]);
+  const modelKey = JSON.stringify([startYear, boiler, evidence.localInspectionsOnly, new Date().toDateString()]);
+  if(state.modelKey !== modelKey || state.body !== body || state.coverageBody !== coverageBody) {
+    const overdueRows = buildMaintenanceOverdueRows(startYear, boiler, evidence);
+    const overdueStats = getOverdueStats(overdueRows);
+    const plan = state.planKey === planKey ? state.plan : buildMaintenanceOutagePlan(startYear, boiler);
+    renderMaintenanceOverview(body, coverageBody, plan, overdueRows, overdueStats);
+    Object.assign(state, { modelKey, body, coverageBody, overdueRows, overdueStats, planKey, plan, surface: null });
+  }
+  const { overdueRows, overdueStats, plan } = state;
+  if(state.surface !== surfaceFilter || state.viz !== window.BTWorkloadViz || state.overdueBody !== overdueBody) {
+    window.BTWorkloadViz?.renderHeatmap(overdueRows, { boiler, startYear, surface: surfaceFilter, ...evidence });
+    Object.assign(state, { surface: surfaceFilter, viz: window.BTWorkloadViz, overdueBody });
+  }
   const filteredOverdueRows = filterMaintenanceOverdueRows(overdueRows, threshold, surfaceFilter);
   const visibleOverdueRows = surfaceFilter === 'all' ? interleaveMaintenanceRowsBySurface(filteredOverdueRows, 120) : filteredOverdueRows.slice(0, 120);
-  const statMap = {
-    'maintenance-overdue-12': overdueStats.over12,
-    'maintenance-overdue-10': overdueStats.over10,
-    'maintenance-overdue-8': overdueStats.over8,
-    'maintenance-overdue-6': overdueStats.over6
-  };
-  Object.entries(statMap).forEach(([id, value]) => {
-    const el = document.getElementById(id);
-    if(el) el.textContent = value.toLocaleString();
-  });
-  renderMaintenanceAgingBuckets(overdueStats);
   overdueBody.innerHTML = visibleOverdueRows.map(row => `
     <tr>
       <td class="priority-cell ${escapeHTML(row.className)}">${escapeHTML(row.priority)}</td>
@@ -4345,7 +4512,14 @@ function renderMaintenancePlan() {
       <td><span class="badge ${row.threshold >= 10 || !row.hasRecord ? 'badge-eco' : row.threshold >= 8 ? 'badge-sh' : 'badge-rh'}">${escapeHTML(row.bucket)}</span></td>
       <td style="font-family:inherit; white-space:normal; min-width:280px;">${escapeHTML(row.action)}</td>
     </tr>`).join('') || '<tr><td colspan="8" style="text-align:center; padding:20px;">当前筛选条件下暂无超期未检查炉管。</td></tr>';
-  const plan = buildMaintenanceOutagePlan(startYear, boiler);
+  renderMaintenanceSummary(boilerText, startYear, overdueStats, surfaceText, threshold, filteredOverdueRows.length, visibleOverdueRows.length, plan);
+}
+function renderMaintenanceOverview(body, coverageBody, plan, overdueRows, overdueStats) {
+  for(const years of [12, 10, 8, 6]) {
+    const el = document.getElementById(`maintenance-overdue-${years}`);
+    if(el) el.textContent = overdueStats[`over${years}`].toLocaleString();
+  }
+  renderMaintenanceAgingBuckets(overdueStats);
   body.innerHTML = plan.map(outage => `
     <tr>
       <td>第${outage.outageNo}次停炉（第${outage.cycleYear}年）</td>
@@ -4376,12 +4550,13 @@ function renderMaintenancePlan() {
         <td>第${outageNo}次停炉 · ${surface.plannedYear || '-'} · 台账${surface.ledgerCount || 0}管 · 未见记录${aging.noRecord} · 12年以上${aging.over12} · 8年以上${aging.over8}</td>
       </tr>`;
   }).join('');
+}
+function renderMaintenanceSummary(boilerText, startYear, overdueStats, surfaceText, threshold, hitCount, visibleCount, plan) {
   const summary = document.getElementById('maintenancePlanSummary');
   const latest = plan.find(item => item.latestMaintenance)?.latestMaintenance;
   const latestText = latest ? `${latest.date || '-'} ${latest.type || ''} ${latest.desc || ''}` : '暂无最近一次检修记录';
-  const workloadTotal = getMaintenanceLedgerSurfaces().reduce((sum, surface) => sum + surface.ledgerCount, 0);
   const thresholdText = threshold === 'never' ? '未见检查记录' : `${threshold}年以上`;
-  if(summary) summary.innerHTML = `<div>ℹ</div><div>${escapeHTML(boilerText)}截至 ${startYear} 年，全量台账 ${overdueStats.total.toLocaleString()} 根中，未见检查记录 ${overdueStats.noRecord.toLocaleString()} 根，12年以上/未见记录 ${overdueStats.over12.toLocaleString()} 根，10年以上/未见记录 ${overdueStats.over10.toLocaleString()} 根，8年以上/未见记录 ${overdueStats.over8.toLocaleString()} 根，6年以上/未见记录 ${overdueStats.over6.toLocaleString()} 根。当前筛选：${escapeHTML(surfaceText)} · ${escapeHTML(thresholdText)}，命中 ${filteredOverdueRows.length.toLocaleString()} 根；全部受热面视图会按系统均衡展示前 ${visibleOverdueRows.length} 根，避免只显示某一个受热面。下方A/C/C安排仍按 ${MAINTENANCE_CYCLE_YEARS} 年滚动覆盖：A修50天承担50%工作量，两次C修各30天、各承担25%；机组检修基线：2号机 2021-11 A修→2023/2025 C修、下次 2027年4月 A修，1号机 2022-10 A修→2024-04/2026-04 C修、下次 2028年4月 A修（单炉视图按机组基线排程）；最近一次检修上下文：${escapeHTML(latestText)}。</div>`;
+  if(summary) summary.innerHTML = `<div>ℹ</div><div>${escapeHTML(boilerText)}截至 ${startYear} 年，全量台账 ${overdueStats.total.toLocaleString()} 根中，未见检查记录 ${overdueStats.noRecord.toLocaleString()} 根，12年以上/未见记录 ${overdueStats.over12.toLocaleString()} 根，10年以上/未见记录 ${overdueStats.over10.toLocaleString()} 根，8年以上/未见记录 ${overdueStats.over8.toLocaleString()} 根，6年以上/未见记录 ${overdueStats.over6.toLocaleString()} 根。当前筛选：${escapeHTML(surfaceText)} · ${escapeHTML(thresholdText)}，命中 ${hitCount.toLocaleString()} 根；全部受热面视图会按系统均衡展示前 ${visibleCount} 根，避免只显示某一个受热面。下方A/C/C安排仍按 ${MAINTENANCE_CYCLE_YEARS} 年滚动覆盖：A修50天承担50%工作量，两次C修各30天、各承担25%；机组检修基线：2号机 2021-11 A修→2023/2025 C修、下次 2027年4月 A修，1号机 2022-10 A修→2024-04/2026-04 C修、下次 2028年4月 A修（单炉视图按机组基线排程）；最近一次检修上下文：${escapeHTML(latestText)}。</div>`;
 }
 function exportMaintenanceOverdueCSV() {
   const startYear = Number(document.getElementById('maintenanceCycleStart')?.value) || new Date().getFullYear();
@@ -6480,10 +6655,9 @@ function canRepairCloudDrawings() {
   if (!currentAuthSession || !currentAuthSession.username) return false;
   return ['user', 'editor', 'admin'].includes(String(currentAuthSession.role || 'user'));
 }
-/* 条件补传单个资产键：仅在探明缺失（404）时用 baseUpdatedAt:null 写入，绝不覆写已存在内容。
-   409 说明并发方刚写入，直接视为已存在；状态未知（401/5xx/断网）绝不写入。 */
-async function ensureCloudDrawingAsset(key, value) {
-  const probe = await cloudStorageProbe(key);
+/* 仅在确认缺失时用 baseUpdatedAt:null 写入；409 表示并发方刚写入。 */
+async function ensureCloudDrawingAsset(key, value, probe = undefined) {
+  if (probe === undefined) probe = await cloudStorageProbe(key);
   if (probe.found === true) return { ok: true, existed: true, status: probe.status };
   if (probe.found !== false) return { ok: false, probeFailed: true, status: probe.status };
   const stored = await cloudStorageWrite(key, value, { baseUpdatedAt: null });
@@ -6501,8 +6675,55 @@ async function verifyCloudDrawingContent(id, data) {
   }
   return false;
 }
-/* 启动后后台静默补传：只扫描当前列表里本机已有原图缓存的图纸，云端 404 才条件补传原图与缩略图，
-   不下载云端原图，不复活已被删除的条目。 */
+/* 每批最多 40 张图、80 个键。只有完整且逐键匹配的响应才能确认缺失，接口 404 也属未知。 */
+async function probeDrawingKeys(keys) {
+  const unknown = status => new Map(keys.map(key => [key, { found: null, status }]));
+  if (!keys.length) return new Map();
+  try {
+    const response = await fetch('/api/drawing-probes', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys })
+    });
+    if (!response.ok) return unknown(response.status);
+    const payload = await response.json();
+    const pending = new Set(keys);
+    const probes = new Map();
+    if (payload?.error || payload?.ok === false || !Array.isArray(payload?.results) || payload.results.length !== keys.length) return unknown(null);
+    for (const row of payload.results) {
+      if (!row || row.error || row.ok === false || row.status !== undefined || !pending.delete(row.key)) return unknown(null);
+      if (row.found === true && typeof row.updatedAt === 'string' && row.updatedAt) {
+        probes.set(row.key, { found: true, updatedAt: row.updatedAt, status: 200 });
+      } else if (row.found === false && row.updatedAt === null) {
+        probes.set(row.key, { found: false, status: 404 });
+      } else return unknown(null);
+    }
+    return probes;
+  } catch { return unknown(null); }
+}
+async function* probeDrawingAssets(list, background) {
+  for (let start = 0; start < list.length; start += 40) {
+    const batch = [];
+    const keys = new Set();
+    for (const item of list.slice(start, start + 40)) {
+      const id = item && item.id;
+      if (!id) continue;
+      const content = !background || !drawingCloudVerified.has(id);
+      const thumb = item.fileType !== 'pdf' && !(background ? drawingThumbMissing : drawingThumbCache).has(id);
+      if (!content && !thumb) continue;
+      // 后台只核对本机有原图的条目。等待网络时不保留一批大图，确认缺失后再取。
+      if (background && !await readAnyLocalDrawingContent(id)) continue;
+      if (content) keys.add(drawingContentKey(id));
+      if (thumb) keys.add(drawingThumbKey(id));
+      batch.push({ id, content, thumb });
+    }
+    const probes = await probeDrawingKeys([...keys]);
+    for (const { id, content, thumb } of batch) {
+      if (!designDrawings.some(d => d && d.id === id)) continue;
+      yield { id, probe: content ? probes.get(drawingContentKey(id)) : null,
+        thumbProbe: thumb ? probes.get(drawingThumbKey(id)) : null };
+    }
+  }
+}
+/* 启动后只补传明确缺失的本机图纸，不下载云端原图。 */
 let drawingRepairInProgress = false;
 async function repairLocalDrawingAssets() {
   if (drawingRepairInProgress || drawingSyncInProgress) return { uploaded: 0, thumbs: 0, failed: 0 };
@@ -6514,37 +6735,39 @@ async function repairLocalDrawingAssets() {
   let thumbs = 0;
   let failed = 0;
   try {
-    for (const item of list) {
-      const id = item && item.id;
-      if (!id) continue;
-      if (!designDrawings.some(d => d && d.id === id)) continue;
-      const localContent = await readAnyLocalDrawingContent(id);
-      if (!localContent) continue;
-      if (!drawingCloudVerified.has(id)) {
-        const res = await ensureCloudDrawingAsset(drawingContentKey(id), localContent);
-        if (res.ok) {
-          drawingCloudVerified.add(id);
-          if (res.uploaded) uploaded += 1;
-        } else {
+    for await (const { id, probe, thumbProbe } of probeDrawingAssets(list, true)) {
+      const error = [probe, thumbProbe].find(p => p && p.found === null);
+      if (error) {
+        failed += 1;
+        if (error.status === 401 || error.status === 403) break;
+        continue;
+      }
+      let localContent = null;
+      if (probe?.found === false || thumbProbe?.found === false) {
+        localContent = await readAnyLocalDrawingContent(id);
+        if (!localContent || !designDrawings.some(d => d && d.id === id)) continue;
+      }
+      if (probe) {
+        const res = await ensureCloudDrawingAsset(drawingContentKey(id), localContent, probe);
+        if (!res.ok) {
           failed += 1;
           if (res.status === 401 || res.status === 403) break;
           continue;
         }
+        drawingCloudVerified.add(id);
+        if (res.uploaded) uploaded += 1;
       }
-      if (item.fileType !== 'pdf' && !drawingThumbMissing.has(id)) {
-        const thumbProbe = await cloudStorageProbe(drawingThumbKey(id));
-        if (thumbProbe.found === false) {
-          const cachedThumb = await readCachedDrawingThumbnail(id);
-          const thumb = cachedThumb && DRAWING_THUMB_DATA_RE.test(cachedThumb)
-            ? cachedThumb
-            : await buildDrawingThumbnail(localContent);
-          if (thumb) {
-            const thumbRes = await cloudStorageWrite(drawingThumbKey(id), thumb, { baseUpdatedAt: null });
-            if (thumbRes && (thumbRes.ok || thumbRes.conflict)) {
-              rememberDrawingThumb(id, thumb);
-              writeCachedDrawingThumbnail(id, thumb).catch(() => null);
-              if (thumbRes.ok) thumbs += 1;
-            }
+      if (thumbProbe?.found === false) {
+        const cachedThumb = await readCachedDrawingThumbnail(id);
+        const thumb = cachedThumb && DRAWING_THUMB_DATA_RE.test(cachedThumb)
+          ? cachedThumb
+          : await buildDrawingThumbnail(localContent);
+        if (thumb && designDrawings.some(d => d && d.id === id)) {
+          const thumbRes = await cloudStorageWrite(drawingThumbKey(id), thumb, { baseUpdatedAt: null });
+          if (thumbRes && (thumbRes.ok || thumbRes.conflict)) {
+            rememberDrawingThumb(id, thumb);
+            writeCachedDrawingThumbnail(id, thumb).catch(() => null);
+            if (thumbRes.ok) thumbs += 1;
           }
         }
       }
@@ -7060,41 +7283,36 @@ async function syncDrawingsToCloud() {
   let thumbs = 0;
   const localMissing = [];
   const cloudErrors = [];
-  for (const item of list) {
-    const id = item.id;
-    /* 只探存在性，不下整份原图：否则同步一次就是几十 MB 流量 */
-    const probe = await cloudStorageProbe(drawingContentKey(id));
+  for await (const { id, probe, thumbProbe } of probeDrawingAssets(list, false)) {
     let localContent = null;
-    if (probe.found === true) {
+    let contentReady = probe.found === true;
+    if (contentReady) {
       existed += 1;
       drawingCloudVerified.add(id);
     } else if (probe.found === false) {
       localContent = await readAnyLocalDrawingContent(id);
+      if (!designDrawings.some(d => d && d.id === id)) continue;
       if (!localContent) {
         localMissing.push(id);
       } else {
         const stored = await cloudStorageWrite(drawingContentKey(id), localContent, { baseUpdatedAt: null });
-        if (stored && stored.ok) {
-          uploaded += 1;
-          drawingCloudVerified.add(id);
-        } else if (stored && stored.conflict) {
-          existed += 1;
+        contentReady = stored && (stored.ok || stored.conflict);
+        if (contentReady) {
+          if (stored.ok) uploaded += 1;
+          else existed += 1;
           drawingCloudVerified.add(id);
         } else {
           cloudErrors.push(describeCloudFailure(stored));
         }
       }
     } else {
-      cloudErrors.push(probe.status ? '探测失败 HTTP ' + probe.status : '探测失败（网络异常）');
+      cloudErrors.push(probe.status ? '探测失败 HTTP ' + probe.status : '探测失败（网络或响应异常）');
     }
     /* 顺手补齐缩略图：仅在云端缺失且手头有本机原图时条件写入，不为缩略图下载云端原图 */
-    if (item.fileType !== 'pdf' && !drawingThumbCache.has(id)) {
+    if (contentReady && thumbProbe?.found === false && !drawingThumbCache.has(id)) {
       const source = localContent || await readAnyLocalDrawingContent(id);
-      if (source) {
-        const thumbProbe = await cloudStorageProbe(drawingThumbKey(id));
-        if (thumbProbe.found === false) {
-          try { if (await storeDrawingThumbnail(id, source)) thumbs += 1; } catch (err) { /* 忽略 */ }
-        }
+      if (source && designDrawings.some(d => d && d.id === id)) {
+        try { if (await storeDrawingThumbnail(id, source)) thumbs += 1; } catch (err) { /* 忽略 */ }
       }
     }
     done += 1;
@@ -7357,10 +7575,15 @@ async function openDrawingViewer(id, options = {}) {
 }
 
 // ========== INIT ==========
+{
+  const startup = prepareCloudStartup();
+  bootstrapCloudStorage(startup);
+  loadAuthSession(startup);
+}
 loadLLMConfigToForm();
 initNav();
-loadAuthSession();
-bootstrapCloudStorage();
-refreshLLMServerStatus();
 applyDemoDataToggle();
+const loadModelStatus = () => { refreshLLMServerStatus(); };
+if(window.requestIdleCallback) window.requestIdleCallback(loadModelStatus, { timeout: 2500 });
+else window.setTimeout?.(loadModelStatus, 500);
 /* 可选模块只由实际使用入口加载；保留各模块就绪后的视图刷新订阅。 */

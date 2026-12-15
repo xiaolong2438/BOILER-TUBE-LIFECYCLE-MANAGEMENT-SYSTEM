@@ -53,6 +53,7 @@ const UPSERT_CHUNK_SQL = 'INSERT INTO app_kv (key, value, updated_at) VALUES (?,
 const DELETE_CHUNK_SQL = 'DELETE FROM app_kv WHERE key >= ? AND key < ?';
 const SELECT_CHUNK_SQL = 'SELECT key, value FROM app_kv WHERE key >= ? AND key < ? ORDER BY key';
 const SELECT_MAIN_SQL = 'SELECT key, value, updated_at FROM app_kv WHERE key = ?';
+const SELECT_CONDITIONAL_SQL = 'SELECT key, updated_at, CASE WHEN updated_at = ? THEN NULL ELSE value END AS value FROM app_kv WHERE key = ?';
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -162,12 +163,23 @@ export async function onRequestGet({ env, request, params }) {
   const key = safeKey(params.key);
   if(!key) return jsonResponse({ error: 'Invalid key' }, { status: 400 });
   /* probe=1：只回存在性与版本，不下内容。同步图纸时用它避免把整批原图重下一遍。 */
-  const probe = new URL(request.url).searchParams.get('probe') === '1';
-  const row = probe
-    ? await env.DB.prepare('SELECT key, updated_at FROM app_kv WHERE key = ?').bind(key).first()
+  const paramsQuery = new URL(request.url).searchParams;
+  const probe = paramsQuery.get('probe') === '1';
+  const ifUpdatedAt = paramsQuery.get('ifUpdatedAt');
+  if(probe) {
+    const version = await env.DB.prepare('SELECT key, updated_at FROM app_kv WHERE key = ?').bind(key).first();
+    if(!version) return jsonResponse({ found: false, key }, { status: 404 });
+    return jsonResponse({ found: true, key, updatedAt: version.updated_at });
+  }
+  // 主行只读一次，版本精确匹配时 SQL 不投影内容，也无需查分块。兼容旧 SQLite 时间戳。
+  const conditional = /^\d{4}-\d{2}-\d{2}(?:T\d\d:\d\d:\d\d(?:\.\d{3})?Z| \d\d:\d\d:\d\d)$/.test(ifUpdatedAt) && parseSqlTimeMs(ifUpdatedAt);
+  const row = conditional
+    ? await env.DB.prepare(SELECT_CONDITIONAL_SQL).bind(ifUpdatedAt, key).first()
     : await readMainRow(env, key);
   if(!row) return jsonResponse({ found: false, key }, { status: 404 });
-  if(probe) return jsonResponse({ found: true, key, updatedAt: row.updated_at });
+  if(conditional && row.updated_at === ifUpdatedAt) {
+    return jsonResponse({ found: true, key, updatedAt: row.updated_at, notModified: true });
+  }
   let parsed = null;
   try { parsed = JSON.parse(row.value); } catch { parsed = null; }
   if(parsed && typeof parsed === 'object' && !Array.isArray(parsed)

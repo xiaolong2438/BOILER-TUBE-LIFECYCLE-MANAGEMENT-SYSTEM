@@ -1,7 +1,7 @@
 import { getSession, jsonResponse } from './_shared.mjs';
 
-export async function onRequestGet({ env, request }) {
-  const session = await getSession(env, request);
+export async function onRequestGet({ env, request, data }) {
+  const session = await getSession(env, request, data);
   if(!session) return jsonResponse({ authenticated: false }, { status: 401 });
   return jsonResponse({
     authenticated: true,

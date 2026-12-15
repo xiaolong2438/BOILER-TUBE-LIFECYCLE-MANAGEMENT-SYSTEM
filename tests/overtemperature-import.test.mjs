@@ -40,6 +40,9 @@ assert.equal(Import.parseTimestamp(new Date(2026, 9, 9, 12, 59, 19), ms), ms('20
 const serial = (Date.UTC(2026, 9, 9, 12, 59, 19) - Date.UTC(1899, 11, 30)) / 86400000;
 assert.equal(Import.parseTimestamp(serial, ms), ms('2026-10-09T12:59:19'));
 assert.equal(Import.parseTimestamp('2026-10-09 12:59:19 +08:00', ms), ms('2026-10-09T12:59:19'));
+for (const source of ['2026-10-31 23:59:59', '2026-11-01 00:00:00']) {
+  assert.equal(Core.formatTime(Import.parseTimestamp(source, ms)), source);
+}
 console.log('ok - timestamp parsing');
 
 /* 3. 月报行归一化：表头带空格/问号也能识别，时长与起止时间互相核对 */

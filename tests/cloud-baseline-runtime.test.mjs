@@ -38,7 +38,7 @@ function harness({ local = db([]), remote = db([]), localAt = '2099-01-01T00:00:
   vm.runInContext(app.slice(0, app.indexOf('// ========== INIT ==========')), ctx);
   ctx.invalidateTubeViews = () => {};
   ctx.invalidateViews = () => {};
-  ctx.syncDesignDrawingsFromCloud = async () => {};
+  ctx.renderDesignDrawings = () => {};
   ctx.showToast = (message, tone) => toasts.push({ message, tone });
   const run = code => vm.runInContext(code, ctx);
   return { ctx, store, writes, toasts, run, local: () => copy(run('userDB')), remote: () => copy(shared),
@@ -46,6 +46,263 @@ function harness({ local = db([]), remote = db([]), localAt = '2099-01-01T00:00:
     editRemote(value) { shared = copy(value); revision = 'v' + (Number(revision.slice(1)) + 1); }
   };
 }
+
+const userKey = 'boiler_user_db';
+const materialKey = 'boiler_material_library';
+const drawingKey = 'boiler_design_drawings_meta';
+const v1 = '2026-11-05T00:00:00.001Z', v2 = '2026-11-05T00:00:00.002Z';
+const unchanged = (key, updatedAt = v1) => ({ found: true, key, updatedAt, notModified: true });
+const tick = () => new Promise(setImmediate);
+
+function returningClient() {
+  const local = db([event('BASE')]);
+  const store = new Map();
+  const versions = { boiler_design_drawings: null };
+  for(const [key, value] of [[userKey, local], [materialKey, []], [drawingKey, []]]) {
+    const updatedAt = key === drawingKey ? null : v1;
+    versions[key] = updatedAt;
+    store.set(key, JSON.stringify(value));
+    store.set('boiler_cloud_baseline:' + key, JSON.stringify({ version: 1, value, updatedAt }));
+  }
+  const h = harness({ local, store });
+  const calls = [];
+  const body = { session: { authenticated: true, username: 'reader', role: 'viewer' }, versions };
+  h.ctx.fetch = async url => {
+    calls.push(url);
+    if(url === '/api/bootstrap') return Response.json(body);
+    if(url === '/api/auth/session') return Response.json(body.session);
+    if(url.startsWith('/api/storage/' + userKey)) return Response.json({ found: true, key: userKey, updatedAt: v2, value: db([event('NEW')]) });
+    return Response.json({ found: false });
+  };
+  const start = () => {
+    const startup = h.ctx.prepareCloudStartup();
+    return Promise.all([h.ctx.bootstrapCloudStorage(startup), h.ctx.loadAuthSession(startup)]);
+  };
+  return { ...h, calls, body, start };
+}
+
+test('回访三份数据未变时只读一次，不重复写盘或读取缺失的旧图纸', async () => {
+  const h = returningClient();
+  const writes = [];
+  h.ctx.localStorage.setItem = key => writes.push(key);
+  await h.start();
+  assert.deepEqual(h.calls, ['/api/bootstrap']);
+  assert.deepEqual(writes, []);
+  assert.equal(h.run('currentAuthSession.username'), 'reader');
+  assert.equal(h.run('cloudRevisions.get("boiler_user_db")'), v1);
+});
+
+test('回访仅重读变更项，同版本离线编辑仍保留并排队', async () => {
+  const h = returningClient();
+  h.body.versions[userKey] = v2;
+  await h.start();
+  assert.equal(h.calls.length, 2);
+  assert.match(h.calls[1], /storage\/boiler_user_db\?/);
+  assert.equal(h.local().events[0].sourceId, 'NEW');
+  const offline = returningClient();
+  offline.editLocal(db([event('BASE'), event('OFFLINE')]));
+  await offline.start();
+  assert.equal(offline.local().events.length, 2);
+  assert.equal(offline.run('cloudPendingValues.has("boiler_user_db")'), true);
+});
+
+test('合并校验期间清本机缓存，迟到版本不能恢复基线或触发删除', async () => {
+  const h = returningClient(), delayed = deferred();
+  h.ctx.fetch = () => delayed.promise;
+  h.ctx.downloadBlob = () => {};
+  const waiting = h.start();
+  h.ctx.clearLocalData();
+  delayed.resolve(Response.json(h.body));
+  await waiting;
+  assert.equal(h.run('readCloudBaseline("boiler_user_db")'), null);
+  assert.equal(h.run('cloudPendingValues.has("boiler_user_db")'), false);
+});
+
+test('版本响应不全回退旧接口，401停止读取并回登录页', async () => {
+  const h = returningClient();
+  delete h.body.versions[userKey];
+  await h.start();
+  assert.ok(h.calls.includes('/api/auth/session'));
+  assert.equal(h.local().events[0].sourceId, 'NEW');
+  const denied = returningClient();
+  denied.ctx.fetch = async url => { denied.calls.push(url); return new Response(null, { status: 401 }); };
+  await denied.start();
+  assert.deepEqual(denied.calls, ['/api/bootstrap']);
+  assert.equal(denied.ctx.location.href, '/login');
+});
+
+test('核心同步先于首屏渲染启动，模型状态在浏览器空闲或延时回退时才加载', () => {
+  for(const idle of [true, false]) {
+    const h = harness(), calls = [];
+    let scheduled;
+    for(const name of ['loadLLMConfigToForm', 'initNav', 'loadAuthSession', 'bootstrapCloudStorage', 'refreshLLMServerStatus', 'applyDemoDataToggle']) {
+      h.ctx[name] = () => calls.push(name);
+    }
+    h.ctx.window[idle ? 'requestIdleCallback' : 'setTimeout'] = (callback, options) => {
+      assert.ok((idle ? options.timeout : options) > 0);
+      scheduled = callback;
+    };
+    h.run(app.slice(app.indexOf('// ========== INIT ==========')));
+    assert.equal(calls[0], 'bootstrapCloudStorage');
+    assert.ok(calls.includes('initNav'));
+    assert.ok(!calls.includes('refreshLLMServerStatus'));
+    scheduled();
+    assert.equal(calls.at(-1), 'refreshLLMServerStatus');
+  }
+});
+
+test('启动先发高优先级检测请求，材料与图纸挂起不阻塞检测，材料到达再次刷新风险', async () => {
+  const h = harness({ remote: db([event('READY')]) });
+  const materials = deferred(), drawings = deferred(), requests = [], views = [];
+  const fetch = h.ctx.fetch;
+  h.ctx.fetch = async (url, init) => {
+    requests.push([url, init.priority]);
+    if(url.endsWith(materialKey)) return materials.promise;
+    if(url.endsWith(drawingKey)) return drawings.promise;
+    return fetch(url, init);
+  };
+  h.ctx.invalidateTubeViews = () => views.push([h.local().events.length, h.store.get(materialKey)]);
+  const booting = h.ctx.bootstrapCloudStorage();
+  await tick();
+  assert.deepEqual(requests[0], ['/api/storage/' + userKey, 'high']);
+  assert.deepEqual(views, [[1, undefined]]);
+  assert.equal(h.local().events[0].sourceId, 'READY');
+  const library = [{ component: '测试', material: 'T91' }];
+  materials.resolve(Response.json({ found: true, value: library, updatedAt: v1 }));
+  await tick();
+  assert.deepEqual(views, [[1, undefined], [1, JSON.stringify(library)]]);
+  drawings.resolve(Response.json({ found: true, value: [], updatedAt: v1 }));
+  await booting;
+  assert.equal(views.length, 2);
+});
+
+test('三业务键跨刷新按共同基线条件 GET，命中后仍提交离线增删改，基线不受本机编辑影响', async () => {
+  const base = db([event('A'), event('DELETE')]);
+  const local = db([event('A', { desc: '离线编辑' }), event('ADD')]);
+  const store = new Map(), gets = [], puts = [];
+  for(const [key, value] of [[userKey, base], [materialKey, []], [drawingKey, []]]) {
+    store.set(key, JSON.stringify(value));
+    store.set('boiler_cloud_baseline:' + key, JSON.stringify({ version: 1, value, updatedAt: v1 }));
+  }
+  const h = harness({ local, store });
+  h.ctx.fetch = async (url, init) => {
+    if(init.method === 'PUT') {
+      puts.push(JSON.parse(init.body));
+      return Response.json({ ok: true, updatedAt: v2 });
+    }
+    const { pathname, searchParams } = new URL(url, 'https://synthetic.example');
+    const key = pathname.split('/').at(-1);
+    gets.push([key, searchParams.get('ifUpdatedAt')]);
+    return Response.json(unchanged(key));
+  };
+  let meta;
+  h.ctx.syncDesignDrawingsFromCloud = async snapshot => { meta = snapshot; };
+  await h.ctx.bootstrapCloudStorage();
+  assert.deepEqual(gets, [userKey, materialKey, drawingKey].map(key => [key, v1]));
+  assert.deepEqual(copy(meta.value), []);
+  assert.deepEqual(h.local(), local);
+  assert.deepEqual(copy(h.ctx.readCloudBaseline(userKey).value), base);
+  await h.ctx.flushCloudStorageSave(userKey);
+  assert.deepEqual(puts, [{ value: local, baseUpdatedAt: v1 }]);
+  assert.equal(h.ctx.readCloudBaseline(userKey).updatedAt, v2);
+});
+
+test('缺失、结构损坏或版本无效的基线直接完整读，轻量响应不可信时仅回退一次', async () => {
+  const value = db([event('ROW')]);
+  const saved = { version: 1, updatedAt: v1, value };
+  for(const baseline of [null, { ...saved, version: 2 }, { ...saved, value: {} }, { ...saved, updatedAt: null },
+    { ...saved, updatedAt: 'invalid' }, { ...saved, updatedAt: 123 }]) {
+    const h = harness();
+    h.store.set('boiler_cloud_baseline:' + userKey, JSON.stringify(baseline));
+    const calls = [];
+    h.ctx.fetch = async url => { calls.push(url); return Response.json({ found: true, value, updatedAt: v2 }); };
+    const snapshot = await h.ctx.readCurrentCloudSnapshot(userKey);
+    assert.deepEqual(calls, ['/api/storage/' + userKey]);
+    assert.deepEqual(copy(snapshot.value), value);
+  }
+  for(const invalid of [unchanged(userKey, v2), unchanged(materialKey), { found: true }, null]) {
+    const h = harness();
+    h.ctx.rememberCloudBaseline(userKey, db([]), v1);
+    const calls = [];
+    h.ctx.fetch = async url => {
+      calls.push(url);
+      return Response.json(calls.length === 1 ? invalid : { found: true, value, updatedAt: v2 });
+    };
+    const snapshot = await h.ctx.readCurrentCloudSnapshot(userKey);
+    assert.deepEqual(calls, ['/api/storage/' + userKey + '?ifUpdatedAt=' + encodeURIComponent(v1), '/api/storage/' + userKey]);
+    assert.deepEqual(copy(snapshot.value), value);
+  }
+});
+
+test('条件 GET 版本变化直接合并完整响应，保留备份，同字段冲突停止上传', async () => {
+  const base = db([event('ROW', { hardness: '180' })]);
+  const local = db([{ ...base.events[0], desc: '离线' }]);
+  for(const conflict of [false, true]) {
+    const remote = db([{ ...base.events[0], ...(conflict ? { desc: '云端' } : { hardness: '185' }) }]);
+    const h = harness({ local });
+    h.ctx.rememberCloudBaseline(userKey, base, v1);
+    const reads = [], writes = [];
+    h.ctx.fetch = async (url, init) => {
+      if(!url.includes(userKey)) return Response.json({ found: false });
+      if(init.method === 'PUT') {
+        writes.push(JSON.parse(init.body));
+        return Response.json({ ok: true, updatedAt: '2026-11-05T00:00:00.003Z' });
+      }
+      reads.push(url);
+      return Response.json({ found: true, key: userKey, updatedAt: v2, value: remote });
+    };
+    await h.ctx.bootstrapCloudStorage();
+    await h.ctx.flushCloudStorageSave(userKey);
+    assert.deepEqual(reads, ['/api/storage/' + userKey + '?ifUpdatedAt=' + encodeURIComponent(v1)]);
+    if(conflict) {
+      assert.equal(writes.length, 0);
+      assert.deepEqual(h.local(), local);
+      assert.deepEqual(JSON.parse(h.store.get('boiler_cloud_conflict:' + userKey)).remote, remote);
+    } else {
+      assert.deepEqual(JSON.parse(h.store.get('boiler_user_db_backup')).data, local);
+      assert.deepEqual(writes, [{ baseUpdatedAt: v2, value: db([{ ...local.events[0], hardness: '185' }]) }]);
+    }
+  }
+});
+
+test('条件命中迟于并发 ACK 时以新版本重读，不回滚已确认的新增', async () => {
+  const h = harness(), delay = deferred(), versions = [];
+  h.ctx.rememberCloudBaseline(userKey, db([]), v1);
+  h.run(`cloudRevisions.set('${userKey}', '${v1}')`);
+  h.ctx.fetch = async (url, init) => {
+    if(init.method === 'PUT') return Response.json({ ok: true, updatedAt: v2 });
+    const version = new URL(url, 'https://synthetic.example').searchParams.get('ifUpdatedAt');
+    versions.push(version);
+    if(version === v1) await delay.promise;
+    return Response.json(unchanged(userKey, version));
+  };
+  const reading = h.ctx.readCurrentCloudSnapshot(userKey);
+  h.editLocal(db([event('ACK')]));
+  await h.ctx.saveCloudValueWithMerge(userKey);
+  delay.resolve();
+  const snapshot = await reading;
+  assert.deepEqual(versions, [v1, v2]);
+  assert.deepEqual(copy(snapshot.value), h.local());
+  snapshot.value.events.length = 0;
+  assert.equal(h.ctx.readCloudBaseline(userKey).value.events.length, 1);
+});
+
+test('会话和图纸先后顺序均只修复一次，只读或元数据失败不修复', async () => {
+  for(const [authFirst, role, valid] of [[true, 'user', true], [false, 'admin', true], [true, 'viewer', true], [true, 'user', false]]) {
+    const h = harness();
+    let repairs = 0;
+    h.ctx.fetch = async () => Response.json({ username: 'synthetic', role });
+    h.ctx.repairLocalDrawingAssets = async () => { repairs++; };
+    h.ctx.renderDesignDrawings = () => {};
+    const auth = () => h.ctx.loadAuthSession();
+    const sync = () => h.run(`syncDesignDrawingsFromCloud({ found: true, value: ${valid ? '[]' : 'null'}, updatedAt: '${v1}' }, null)`);
+    await (authFirst ? auth() : sync());
+    assert.equal(repairs, 0);
+    await (authFirst ? sync() : auth());
+    await auth();
+    assert.equal(repairs, valid && role !== 'viewer' ? 1 : 0);
+  }
+});
 
 test('两设备离线独立新增不依赖本机时钟，启动合并后才写云端', async () => {
   for(const localAt of ['2000-01-01T00:00:00Z', '2099-01-01T00:00:00Z']) {

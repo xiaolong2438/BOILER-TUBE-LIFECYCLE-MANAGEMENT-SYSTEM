@@ -70,7 +70,7 @@
     if (!Number.isFinite(d.getTime()) || d.getUTCFullYear() < 1 || d.getUTCFullYear() > 9999) return '';
     return pad(d.getUTCFullYear(), 4) + '-' + pad(d.getUTCMonth() + 1) + '-' + pad(d.getUTCDate()) + 'T' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes()) + ':' + pad(d.getUTCSeconds());
   }
-  function formatTime(value) { var s = toInputTime(value); return s ? s.replace('T', ' ') + ' +08:00' : ''; }
+  function formatTime(value) { return toInputTime(value).replace('T', ' '); }
 
   var REGION_KEYS = ['sys','comp','wall','spaces','posFrom','posTo','pos2From','pos2To','tubeFrom','tubeTo','dirs','parts','corners','layers','nozzles'];
   var ARRAY_KEYS = ['spaces','dirs','parts','corners','layers','nozzles'];
@@ -267,6 +267,53 @@
     var boundary = getConfigEffectiveTo(config, configs);
     return boundary === null || (end !== null && end <= boundary);
   }
+  function groupByPoint(items) {
+    var groups = new Map();
+    items.forEach(function (item) {
+      if (!item) return;
+      if (!groups.has(item.pointId)) groups.set(item.pointId, []);
+      groups.get(item.pointId).push(item);
+    });
+    return groups;
+  }
+  // 每次批量计算建立独立索引。保留所有版本（包括未映射版本）作为生效边界。
+  function configLookup(configs, grouped = groupByPoint(configs)) {
+    var index = new Map();
+    grouped.forEach(function (versions, pointId) {
+      var byId = new Map(), times = new Map(), repeated = false;
+      versions.forEach(function (c) {
+        if (byId.has(c.id)) repeated = true;
+        else byId.set(c.id, c);
+        var at = parseTime(c.effectiveFrom);
+        if (at !== null) times.set(at, times.has(at) ? null : c);
+      });
+      // 重复 ID 的异常输入仍按原来的首个引用与逐项生效期判定处理。
+      if (repeated) {
+        index.set(pointId, function (r) {
+          var c = byId.get(r.configId);
+          return c && covers(r, c, versions) ? c : null;
+        });
+        return;
+      }
+      var windows = new Map();
+      var starts = Array.from(times.keys()).sort(function (a, b) { return a - b; });
+      starts.forEach(function (from, i) {
+        var c = times.get(from);
+        if (object(c)) windows.set(c.id, { config:c, from:from, to:starts[i + 1] });
+      });
+      index.set(pointId, function (r, start, end) {
+        var w = windows.get(r.configId);
+        if (!w || start === null || start < w.from || (w.to !== undefined && start >= w.to)) return null;
+        if (r.kind === 'observation') return r.endAt === null ? w.config : null;
+        if (r.kind !== 'interval' || (r.endAt !== null && (end === null || end <= start))) return null;
+        return w.to === undefined || (end !== null && end <= w.to) ? w.config : null;
+      });
+    });
+    return function (r, start, end) {
+      var lookup = index.get(r.pointId);
+      return lookup ? lookup(r, start, end) : null;
+    };
+  }
   function stable(value) {
     if (Array.isArray(value)) return '[' + value.map(stable).join(',') + ']';
     if (object(value)) return '{' + Object.keys(value).sort().map(function (k) { return JSON.stringify(k) + ':' + stable(value[k]); }).join(',') + '}';
@@ -308,11 +355,10 @@
       if (c.revision !== maxRevision + 1) errors.push('新配置 revision 必须为现有最大序号加一');
     }
     if (!errors.length) {
-      var proposed = others.concat([c]);
+      var lookup = configLookup(siblings.concat([c]));
       records.forEach(function (r) {
         if (!r || r.pointId !== c.pointId) return;
-        var ref = proposed.find(function (x) { return x.id === r.configId && x.pointId === r.pointId; });
-        if (!ref || !covers(r, ref, proposed)) errors.push('配置生效期会改变既有记录版本或跨越区间: ' + (r.id || '(无编号)'));
+        if (!lookup(r, parseTime(r.startAt), parseTime(r.endAt))) errors.push('配置生效期会改变既有记录版本或跨越区间: ' + (r.id || '(无编号)'));
       });
     }
     return result(c, errors);
@@ -389,16 +435,17 @@
     return { recordCount:0, observationCount:0, intervalRecordCount:0, openCount:0, mergedCount:0, durationMs:0, longestMs:0, peakC:null, maxExcessC:null, intervals:[], latestAt:null, partialPeak:false, peakFromClippedInterval:false, estimatedPeakC:null, estimatedMaxExcessC:null, peakIncludesObservations:false, partialIntervalCount:0, excludedIntervalCount:0 };
   }
   function maxNullable(a, b) { return a === null ? b : Math.max(a, b); }
-  function summarize(records, configs, options) {
+  function summarize(records, configs, options, lookup = null) {
     var s = emptySummary(), w = windowBounds(options), intervals = [];
     configs = Array.isArray(configs) ? configs : [];
     if (!w.valid) { s.errors = ['统计窗口无效']; return s; }
     if (w.from === w.to) return s;
+    lookup = lookup || configLookup(configs);
     latestRecords(records).forEach(function (r) {
       if (r.status !== 'active' || !finite(r.temperatureC)) return;
       var start = parseTime(r.startAt), end = r.endAt === null ? null : parseTime(r.endAt);
-      var config = configs.find(function (c) { return c && c.id === r.configId && c.pointId === r.pointId; });
-      if (!config || start === null || !covers(r, config, configs)) return;
+      var config = lookup(r, start, end);
+      if (!config) return;
       var observation = r.kind === 'observation';
       if (observation ? start < w.from || start >= w.to : start >= w.to || (end !== null && end <= w.from)) return;
       s.recordCount += 1;
@@ -471,7 +518,7 @@
   }
   /* 每条已核定区间按“最高温度相对当时有效限值”的超限幅度归档。
    * 重叠时段只计一次，并归入重叠中的最高档；因此各档时长之和等于总并集时长。 */
-  function bandSummary(records, configs, options) {
+  function bandSummary(records, configs, options, lookup = null) {
     options = object(options) ? options : {};
     configs = Array.isArray(configs) ? configs : [];
     var w = windowBounds(options), edges = bandEdges(options.edgesC), meta = bandMeta(edges);
@@ -480,6 +527,7 @@
     var empty = { bands:bands, durationMs:0, recordCount:0, policy:policy, method:'interval_peak_highest_overlap' };
     if (!w.valid || w.from === w.to) return empty;
     var pointId = options.pointId === undefined ? null : options.pointId;
+    lookup = lookup || configLookup(configs);
     var intervals = [];
     latestRecords(records).forEach(function (r) {
       if (!object(r) || r.status !== 'active' || r.kind !== 'interval' || r.verified !== true) return;
@@ -488,8 +536,8 @@
       var start = parseTime(r.startAt), end = r.endAt === null ? null : parseTime(r.endAt);
       if (start === null || end === null || end <= start) return;
       if (start >= w.to || end <= w.from) return;
-      var config = configs.find(function (c) { return c && c.id === r.configId && c.pointId === r.pointId; });
-      if (!config || !covers(r, config, configs) || !hasLimit(config) || r.temperatureC < config.limitC) return;
+      var config = lookup(r, start, end);
+      if (!hasLimit(config) || r.temperatureC < config.limitC) return;
       var band = bandIndex(Math.max(0, r.temperatureC - config.limitC), edges);
       if (band < 0) return;
       var a = Math.max(start, w.from), b = Math.min(end, w.to);
@@ -543,8 +591,9 @@
     }
     var before = all.filter(function (r) { var start = parseTime(r.startAt); return start !== null && start < fromAt; });
     var eligible = all.filter(function (r) { var start = parseTime(r.startAt); return start !== null && start >= fromAt; });
-    var summary = summarize(eligible, configs, { from:fromAt, to:nowAt });
-    var bands = bandSummary(eligible, configs, { from:fromAt, to:nowAt, edgesC:options.edgesC });
+    var lookup = configLookup(configs);
+    var summary = summarize(eligible, configs, { from:fromAt, to:nowAt }, lookup);
+    var bands = bandSummary(eligible, configs, { from:fromAt, to:nowAt, edgesC:options.edgesC }, lookup);
     var last = summary.intervals.length ? summary.intervals[summary.intervals.length - 1] : null;
     return { basis:basis, fromAt:fromAt, toAt:nowAt, durationMs:summary.durationMs, recordCount:summary.recordCount,
       intervalRecordCount:summary.intervalRecordCount, openCount:summary.openCount, beforeStartRecordCount:before.length,
@@ -565,33 +614,35 @@
     if (!w.valid) errors.push('统计窗口无效');
     if (installedAt !== null && w.valid) currentOptions.from = Math.max(w.from, installedAt);
     if (errors.length || (w.valid && currentOptions.from !== undefined && parseTime(currentOptions.from) > w.to)) currentOptions = { from:0, to:0 };
-    var associations = [], allRecords = [], deduped = latestRecords(records), seenPoints = new Set();
+    var associations = [], allRecords = [], seenPoints = new Set();
+    var byPoint = groupByPoint(configs), recordsByPoint = groupByPoint(latestRecords(records));
+    var lookup = configLookup(configs, byPoint);
     if (normalized) points.forEach(function (point) {
       if (!point || seenPoints.has(point.id) || point.unit !== normalized.parts.boiler) return;
       seenPoints.add(point.id);
-      var mapped = configs.filter(function (c) {
-        return c && c.pointId === point.id && c.mappingConfirmed === true && text(c.mappingBasis) && Array.isArray(c.regions) && c.regions.some(function (region) {
+      var versions = byPoint.get(point.id) || [];
+      var mapped = versions.filter(function (c) {
+        return c.mappingConfirmed === true && text(c.mappingBasis) && Array.isArray(c.regions) && c.regions.some(function (region) {
           var check = validateRegion(region, rows);
           return check.ok && matchParts(normalized.parts, check.value);
         });
       });
       if (!mapped.length) return;
       var ids = new Set(mapped.map(function (c) { return c.id; }));
-      var matchingRecords = deduped.filter(function (r) { return r.pointId === point.id && ids.has(r.configId); });
-      var currentConfig = resolveConfig(configs, point.id, currentAt);
+      var matchingRecords = (recordsByPoint.get(point.id) || []).filter(function (r) { return ids.has(r.configId); });
+      var currentConfig = resolveConfig(versions, point.id, currentAt);
       var currentlyMapped = currentConfig && ids.has(currentConfig.id);
-      var hasHistoricalEvidence = summarize(matchingRecords, configs).recordCount > 0;
       // 未来/已迁走且无有效 active 证据的旧映射，不伪装成当前关联。
-      if (!currentlyMapped && !hasHistoricalEvidence) return;
-      allRecords = allRecords.concat(matchingRecords);
-      var ptBands = bandSummary(matchingRecords, configs, currentOptions);
+      if (!currentlyMapped && !summarize(matchingRecords, configs, undefined, lookup).recordCount) return;
+      matchingRecords.forEach(function (r) { allRecords.push(r); });
+      var ptBands = bandSummary(matchingRecords, configs, currentOptions, lookup);
       var isDirect = !!(normalized && normalized.parts && Number.isSafeInteger(point.directPos) && point.directPos === normalized.parts.posNum);
-      associations.push({ point:point, configs:mapped, isDirect:isDirect, bands:ptBands.bands, summary:summarize(matchingRecords, configs, currentOptions), areaSummary:summarize(matchingRecords, configs, options) });
+      associations.push({ point:point, configs:mapped, isDirect:isDirect, bands:ptBands.bands, summary:summarize(matchingRecords, configs, currentOptions, lookup), areaSummary:summarize(matchingRecords, configs, options, lookup) });
     });
-    var summary = summarize(allRecords, configs, currentOptions);
-    var bandsOut = bandSummary(allRecords, configs, currentOptions);
-    var areaBandsOut = bandSummary(allRecords, configs, options);
-    var out = { status:!associations.length ? 'unmapped' : summary.recordCount ? 'available' : 'no-records', points:associations, summary:summary, areaSummary:summarize(allRecords, configs, options), bandSummary:bandsOut, areaBandSummary:areaBandsOut, tubePosNum:normalized && normalized.parts ? normalized.parts.posNum : null, installedAt:installedAt, code:normalized ? normalized.code : null };
+    var summary = summarize(allRecords, configs, currentOptions, lookup);
+    var bandsOut = bandSummary(allRecords, configs, currentOptions, lookup);
+    var areaBandsOut = bandSummary(allRecords, configs, options, lookup);
+    var out = { status:!associations.length ? 'unmapped' : summary.recordCount ? 'available' : 'no-records', points:associations, summary:summary, areaSummary:summarize(allRecords, configs, options, lookup), bandSummary:bandsOut, areaBandSummary:areaBandsOut, tubePosNum:normalized && normalized.parts ? normalized.parts.posNum : null, installedAt:installedAt, code:normalized ? normalized.code : null };
     if (!normalized) errors.push('管段编码无效或未在已确认矩阵范围内');
     if (errors.length) out.errors = errors;
     return out;

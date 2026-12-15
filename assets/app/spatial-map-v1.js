@@ -373,19 +373,32 @@
         <div class="sm-hover-bar" data-sm-bar>悬停或点击任意管位格可查看精准编码与实测状态，点击直达该管寿命档案。</div>
       </div>`;
 
+    // 初始机组和受热面只由外部传入，内部切换沿用当前状态。
+    const redraw = () => renderTubeMatrix(host, { compact });
     host.onclick = event => {
       const unitBtn = event.target.closest('[data-sm-unit]');
-      if (unitBtn) { state.unit = unitBtn.dataset.smUnit; renderTubeMatrix(host, options); return; }
+      if (unitBtn) { state.unit = unitBtn.dataset.smUnit; redraw(); return; }
       const filterBtn = event.target.closest('[data-sm-filter]');
-      if (filterBtn) { state.filter = filterBtn.dataset.smFilter; renderTubeMatrix(host, options); return; }
+      if (filterBtn) {
+        const filter = filterBtn.dataset.smFilter;
+        if (filter === state.filter) return;
+        state.filter = filter;
+        host.querySelectorAll('[data-sm-filter]').forEach(btn => {
+          btn.setAttribute('aria-pressed', String(btn.dataset.smFilter === filter));
+        });
+        host.querySelectorAll('[data-sm-code]').forEach(cell => {
+          cell.classList.toggle('is-dim', filter !== 'all' && !cell.classList.contains(`sm-c-${filter}`));
+        });
+        return;
+      }
       const cellBtn = event.target.closest('[data-sm-code]');
       if (cellBtn && typeof window.openTubeProfile === 'function') {
         window.openTubeProfile(cellBtn.dataset.smCode, { profileOnly: true });
       }
     };
     host.onchange = event => {
-      if (event.target.matches('[data-sm-sys]')) { state.sys = event.target.value; state.sliceId = ''; renderTubeMatrix(host, options); return; }
-      if (event.target.matches('[data-sm-slice]')) { state.sliceId = event.target.value; renderTubeMatrix(host, options); }
+      if (event.target.matches('[data-sm-sys]')) { state.sys = event.target.value; state.sliceId = ''; redraw(); return; }
+      if (event.target.matches('[data-sm-slice]')) { state.sliceId = event.target.value; redraw(); }
     };
     host.onmouseover = event => {
       const cellBtn = event.target.closest('[data-sm-code]');

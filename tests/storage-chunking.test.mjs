@@ -5,6 +5,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { onRequestGet, onRequestPut, onRequestDelete } from '../functions/api/storage/[key].js';
+import { onRequestPost as probeDrawings } from '../functions/api/drawing-probes.js';
+import { onRequest as middleware } from '../functions/_middleware.js';
 
 const schema = readFileSync(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8');
 
@@ -27,7 +29,8 @@ async function call(db, handler, method, key, body, query = '') {
     ...(body === undefined ? {} : { body: JSON.stringify(body) })
   });
   const response = await handler({ env: { DB: db }, request, params: { key } });
-  return { status: response.status, body: await response.json(), headers: response.headers };
+  const raw = await response.text();
+  return { status: response.status, body: JSON.parse(raw), headers: response.headers, bytes: Buffer.byteLength(raw) };
 }
 
 async function countRows(db, pattern) {
@@ -128,6 +131,9 @@ test('缺失的分块返回 500 而非拼出错值', async (t) => {
   const get = await call(db, onRequestGet, 'GET', 'broken_key');
   assert.equal(get.status, 500);
   assert.match(get.body.error, /incomplete/);
+  const query = '?ifUpdatedAt=' + encodeURIComponent(put.body.updatedAt);
+  assert.equal((await call(db, onRequestGet, 'GET', 'broken_key', undefined, query)).body.notModified, true);
+  assert.equal((await call(db, onRequestGet, 'GET', 'broken_key', undefined, '?ifUpdatedAt=2000-01-01T00:00:00Z')).status, 500);
 });
 
 test('非法键被拒绝（含 # 的键保留给分块命名空间）', async (t) => {
@@ -179,6 +185,112 @@ test('probe=1 只返回存在性与版本，不返回内容', async (t) => {
   const missing = await call(db, onRequestGet, 'GET', 'probe_missing', undefined, '?probe=1');
   assert.equal(missing.status, 404);
   assert.equal(missing.headers.get('Cache-Control'), 'no-store');
+});
+
+test('条件 GET 同版本只查版本列，变化在同一请求返回完整分块，记录响应正文传输量', async t => {
+  const { db } = fixture(t);
+  const key = 'boiler_user_db';
+  const value = { events: Array.from({ length: 5000 }, (_, i) => ({
+    sourceId: `synthetic-${i}`, code: `T-${i}`, date: '2026-11-05', desc: '炉管测厚记录', thickness: '7.1'
+  })), replacements: [] };
+  const put = await call(db, onRequestPut, 'PUT', key, { value });
+  assert.ok(put.body.parts > 1);
+  const query = '?ifUpdatedAt=' + encodeURIComponent(put.body.updatedAt);
+  const full = await call(db, onRequestGet, 'GET', key);
+  assert.deepEqual(full.body.value, value);
+  const sql = [], prepare = db.prepare.bind(db);
+  db.prepare = statement => { sql.push(statement); return prepare(statement); };
+  const hit = await call(db, onRequestGet, 'GET', key, undefined, query);
+  assert.equal(sql.length, 1, '命中只读主行一次，不查分块');
+  assert.match(sql[0], /CASE WHEN updated_at = \? THEN NULL ELSE value END/i);
+  assert.equal(db.sql.prepare(sql[0]).get(put.body.updatedAt, key).value, null);
+  assert.equal(hit.status, 200);
+  assert.deepEqual(hit.body, { found: true, key, updatedAt: put.body.updatedAt, notModified: true });
+  assert.equal(hit.headers.get('Cache-Control'), 'no-store');
+  assert.ok(hit.bytes * 1000 < full.bytes);
+  t.diagnostic(`5000 条合成检测记录，未压缩 UTF-8 JSON 响应正文 ${full.bytes} B → ${hit.bytes} B，减少 ${((1 - hit.bytes / full.bytes) * 100).toFixed(3)}%`);
+
+  value.events[0].thickness = '6.9';
+  const next = await call(db, onRequestPut, 'PUT', key, { value, baseUpdatedAt: put.body.updatedAt });
+  for(const suffix of [query, '?ifUpdatedAt=invalid', '?ifUpdatedAt=']) {
+    sql.length = 0;
+    const changed = await call(db, onRequestGet, 'GET', key, undefined, suffix);
+    assert.equal(sql.length, 2, '变化时只查一次主行和一次分块');
+    assert.match(sql[1], /WHERE key >= \? AND key < \?/);
+    assert.deepEqual(changed.body, { found: true, key, value, updatedAt: next.body.updatedAt });
+    assert.equal(changed.bytes, full.bytes);
+  }
+  const missing = await call(db, onRequestGet, 'GET', 'missing', undefined, query);
+  assert.equal(missing.status, 404);
+  assert.equal(missing.body.found, false);
+});
+
+test('条件 GET 精确匹配旧 SQLite 版本，probe 优先，损坏版本仍返回完整内容', async t => {
+  const { db } = fixture(t);
+  const key = 'boiler_material_library', version = '2026-01-01 00:00:00';
+  db.sql.prepare('INSERT INTO app_kv (key, value, updated_at) VALUES (?, ?, ?)').run(key, '[]', version);
+  const get = suffix => call(db, onRequestGet, 'GET', key, undefined, '?ifUpdatedAt=' + suffix);
+  assert.equal((await get(encodeURIComponent(version))).body.notModified, true);
+  assert.deepEqual((await get('2026-01-01T00:00:00.000Z')).body.value, []);
+  assert.deepEqual((await get(encodeURIComponent(version) + '&probe=1')).body, { found: true, key, updatedAt: version });
+  db.sql.prepare('UPDATE app_kv SET updated_at = ? WHERE key = ?').run('broken', key);
+  assert.deepEqual((await get('broken')).body.value, []);
+});
+
+function drawingRequest(db, body, authenticated = true) {
+  const request = new Request('https://synthetic.example/api/drawing-probes', {
+    method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json', Cookie: authenticated ? 'bt_session=synthetic-editor-session' : '' }
+  });
+  const ctx = { request, env: { DB: db }, data: {}, next: () => probeDrawings(ctx) };
+  return middleware(ctx);
+}
+
+test('批量图纸探测通过会话校验后一次查版本，明确区分存在与缺失', async t => {
+  const { db } = fixture(t);
+  const keys = ['boiler_drawing_content:dw_A', 'boiler_drawing_thumb:dw_A', 'boiler_drawing_content:dw_a'];
+  const saved = await call(db, onRequestPut, 'PUT', keys[0], { value: 'X'.repeat(90000) });
+  const legacy = '2025-01-01 00:00:00';
+  db.sql.prepare('INSERT INTO app_kv VALUES (?, ?, ?)').run(keys[1], '"thumb"', legacy);
+  const sql = [], prepare = db.prepare.bind(db);
+  db.prepare = statement => { sql.push(statement); return prepare(statement); };
+  assert.equal((await drawingRequest(db, { keys }, false)).status, 401);
+  assert.ok(!sql.some(s => s.includes('app_kv')));
+  sql.length = 0;
+  const response = await drawingRequest(db, { keys });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+  assert.equal(sql.length, 2, '一次鉴权与一次图纸查询');
+  assert.doesNotMatch(sql[1], /\bvalue\b|\*/i);
+  const { results } = await response.json();
+  assert.deepEqual(keys.map(key => results.find(row => row.key === key)), [
+    { key: keys[0], found: true, updatedAt: saved.body.updatedAt },
+    { key: keys[1], found: true, updatedAt: legacy },
+    { key: keys[2], found: false, updatedAt: null }
+  ]);
+});
+
+test('批量探测限制键范围、数量和正文大小，查询异常与缺行不得判为缺失', async t => {
+  const { db } = fixture(t);
+  const prefix = 'boiler_drawing_content:';
+  const keys = Array.from({ length: 80 }, (_, i) => prefix + String(i).padStart(64, 'd'));
+  assert.equal((await drawingRequest(db, { keys })).status, 200);
+  for (const invalid of [[], [...keys, prefix + 'extra'], [keys[0], keys[0]], [null], ['boiler_user_db'],
+    [prefix], [prefix + 'a#p000'], [prefix + 'a'.repeat(65)], [prefix + 'a:b'], ['boiler_drawing_thumb:bad/']]) {
+    assert.equal((await drawingRequest(db, { keys: invalid })).status, 400);
+  }
+  assert.equal((await drawingRequest(db, '{')).status, 400);
+  assert.equal((await drawingRequest(db, ' '.repeat(8193))).status, 413);
+  const prepare = db.prepare.bind(db);
+  for (const result of [{ success: true, results: [] }, { success: false, results: [] }, null]) {
+    db.prepare = sql => sql.includes('app_kv') ? { bind: () => ({ all: async () => {
+      if (!result) throw new Error('DB unavailable');
+      return result;
+    } }) } : prepare(sql);
+    const response = await drawingRequest(db, { keys });
+    assert.equal(response.status, 500);
+    assert.equal((await response.json()).results, undefined);
+  }
 });
 
 test('baseUpdatedAt 并发冲突返回 409，且旧值保持不变', async (t) => {

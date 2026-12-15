@@ -15,19 +15,22 @@ function createSharedCloud() {
   return {
     rows,
     requests: [],
-    failProbe: new Map(),
+    batchResponse: null,
     failPut: new Map(),
     async handleFetch(url, init = {}) {
       const parsed = new URL(String(url), 'https://synthetic.example');
       const key = decodeURIComponent(parsed.pathname.split('/').at(-1));
       const method = (init.method || 'GET').toUpperCase();
       const probe = parsed.searchParams.get('probe') === '1';
-      this.requests.push({ method, key, probe });
+      if (method === 'POST' && parsed.pathname === '/api/drawing-probes') {
+        const { keys } = JSON.parse(init.body);
+        this.requests.push({ method, keys });
+        const results = keys.map(key => ({ key, found: rows.has(key), updatedAt: rows.get(key)?.updatedAt ?? null }));
+        if (this.batchResponse) return this.batchResponse(results);
+        return Response.json({ results });
+      }
+      this.requests.push({ method, key, probe, base: method === 'PUT' ? JSON.parse(init.body).baseUpdatedAt : undefined });
       if (method === 'GET') {
-        if (probe && this.failProbe.has(key)) {
-          const status = this.failProbe.get(key);
-          return new Response(JSON.stringify({ error: 'probe failed' }), { status });
-        }
         const entry = rows.get(key);
         if (!entry) return new Response(JSON.stringify({ found: false, key }), { status: 404 });
         if (probe) return new Response(JSON.stringify({ found: true, key, updatedAt: entry.updatedAt }), { status: 200 });
@@ -168,11 +171,14 @@ test('探测返回 500/401 时绝不盲目写回，手动同步准确区分本�
   const dProbeFail = { id: 'dw_probe_500', name: '探测异常', drawingNo: '', sys: 'GGRQ', fileName: 'b.png', fileType: 'image', size: 100, uploadedAt: '2026-11-18' };
   const dWriteFail = { id: 'dw_write_403', name: '写入被拒', drawingNo: '', sys: 'GGRQ', fileName: 'c.png', fileType: 'image', size: 100, uploadedAt: '2026-11-18' };
 
-  cloud.failProbe.set(CONTENT_PREFIX + dProbeFail.id, 500);
+  cloud.batchResponse = results => results.some(row => row.key === CONTENT_PREFIX + dProbeFail.id)
+    ? Response.json({ error: 'probe failed' }, { status: 500 }) : Response.json({ results });
+  const existing = Array.from({ length: 38 }, (_, i) => ({ ...dMissing, id: 'existing_' + i }));
+  for (const { id } of existing) cloud.rows.set(CONTENT_PREFIX + id, { updatedAt: 'r1' });
   cloud.failPut.set(CONTENT_PREFIX + dWriteFail.id, { status: 403, error: '当前账号无权执行此操作' });
 
   const client = createClient(cloud, {
-    localMeta: [dMissing, dProbeFail, dWriteFail],
+    localMeta: [dMissing, dWriteFail, ...existing, dProbeFail],
     localOriginals: {
       [dProbeFail.id]: 'data:image/png;base64,AAAA',
       [dWriteFail.id]: 'data:image/png;base64,BBBB'
@@ -189,7 +195,73 @@ test('探测返回 500/401 时绝不盲目写回，手动同步准确区分本�
   assert.match(client.statusEl.textContent, /HTTP 403/, '应暴露写入失败状态码');
 });
 
-test('只读会话或无会话不触发后台自动补传，且已存在内容遇到并发 409 不会覆写', async () => {
+test('后台与手动按 40 张分批，只查版本且不探测 PDF 缩略图', async () => {
+  const localMeta = Array.from({ length: 83 }, (_, i) => ({ id: 'dw_' + i, fileType: i === 82 ? 'pdf' : 'image' }));
+  const localOriginals = Object.fromEntries(localMeta.map(({ id }) => [id, 'data:image/png;base64,AAAA']));
+  for (const action of ['repairLocalDrawingAssets', 'syncDrawingsToCloud']) {
+    const cloud = createSharedCloud();
+    for (const { id } of localMeta) {
+      for (const prefix of [CONTENT_PREFIX, THUMB_PREFIX]) cloud.rows.set(prefix + id, { updatedAt: '2026-01-01 00:00:00' });
+    }
+    cloud.batchResponse = results => Response.json({ results: results.reverse() });
+    const client = createClient(cloud, { localMeta, localOriginals });
+    await client.ctx[action]();
+    const batches = cloud.requests.filter(r => r.method === 'POST');
+    assert.deepEqual(batches.map(r => r.keys.length), [80, 80, 5]);
+    assert.equal(batches.flatMap(r => r.keys).includes(THUMB_PREFIX + 'dw_82'), false);
+    assert.equal(cloud.requests.some(r => r.key?.startsWith('boiler_drawing_')), false);
+    assert.equal(client.run('drawingCloudVerified.size'), 83);
+  }
+});
+
+test('批量接口异常、漏项和无效结果均保持未知，不补传原图或缩略图', async () => {
+  const localMeta = [{ id: 'dw_error', fileType: 'image' }];
+  const localOriginals = { dw_error: 'data:image/png;base64,AAAA' };
+  for (const batchResponse of [
+    ...[401, 403, 404, 500].map(status => () => Response.json({}, { status })),
+    () => { throw new Error('offline'); },
+    () => new Response('bad JSON'),
+    ([content]) => Response.json({ results: [content] }),
+    ([content]) => Response.json({ results: [content, content] }),
+    ([content, thumb]) => Response.json({ results: [content, { ...thumb, key: 'other' }] }),
+    ([content, thumb]) => Response.json({ results: [{ ...content, found: null }, thumb] }),
+    ([content, thumb]) => Response.json({ results: [{ ...content, status: 500 }, thumb] }),
+    results => Response.json({ error: 'failed', results })
+  ]) {
+    const cloud = createSharedCloud();
+    cloud.batchResponse = batchResponse;
+    const client = createClient(cloud, { localMeta, localOriginals });
+    const repair = await client.ctx.repairLocalDrawingAssets();
+    assert.equal(repair.failed, 1);
+    await client.ctx.syncDrawingsToCloud();
+    assert.match(client.statusEl.textContent, /云端失败 1 张/);
+    assert.doesNotMatch(client.statusEl.textContent, /本机缺少内容/);
+    assert.equal(client.run('drawingCloudVerified.size'), 0);
+    assert.equal(cloud.requests.filter(r => r.method === 'POST').length, 2);
+    assert.equal(cloud.requests.some(r => r.key?.startsWith('boiler_drawing_')), false);
+  }
+});
+
+test('批量探测后删除条目不会被复活，并发创建返回 409 保留云端版本', async () => {
+  const cloud = createSharedCloud();
+  const client = createClient(cloud, {
+    localMeta: [{ id: 'race', fileType: 'pdf' }, { id: 'removed', fileType: 'image' }],
+    localOriginals: { race: 'data:application/pdf;base64,AAAA', removed: 'data:image/png;base64,AAAA' }
+  });
+  cloud.batchResponse = results => {
+    cloud.rows.set(CONTENT_PREFIX + 'race', { updatedAt: 'r1', value: 'winner' });
+    client.run('designDrawings = designDrawings.filter(d => d.id !== "removed")');
+    return Response.json({ results });
+  };
+  const outcome = await client.ctx.repairLocalDrawingAssets();
+  assert.equal(outcome.failed, 0);
+  assert.equal(outcome.uploaded, 0);
+  assert.deepEqual(cloud.requests.filter(r => r.method === 'PUT').map(r => [r.key, r.base]), [[CONTENT_PREFIX + 'race', null]]);
+  assert.equal(cloud.rows.get(CONTENT_PREFIX + 'race').value, 'winner');
+  assert.equal(client.run('drawingCloudVerified.has("race")'), true);
+});
+
+test('只读会话或无会话不触发后台自动补传，已存在内容不会覆写', async () => {
   const cloud = createSharedCloud();
   const meta = { id: 'dw_ro_1', name: '只读测试', drawingNo: '', sys: 'GGRQ', fileName: 'ro.png', fileType: 'image', size: 100, uploadedAt: '2026-11-18' };
 

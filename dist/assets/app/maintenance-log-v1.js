@@ -193,14 +193,37 @@
     }
   }
 
+  var mergeScheduled = false;
+  var mergeTask = null;
+  var cloudReady = false;
+  var pendingSave = false;
+
+  function scheduleMerge() {
+    if (mergeScheduled || mergeTask || typeof global.cloudStorageRequest !== 'function') return;
+    if (typeof global.cloudStorageEnabled === 'function' && !global.cloudStorageEnabled()) return;
+    mergeScheduled = true;
+    function run() { if (mergeScheduled) mergeCloud(); }
+    if (typeof global.requestIdleCallback === 'function') global.requestIdleCallback(run, { timeout: 3000 });
+    else global.setTimeout(run, 1000);
+  }
+
   function queueCloud() {
     try {
-      if (typeof global.queueCloudStorageSave === 'function') global.queueCloudStorageSave(STORAGE_KEY, entries);
+      // 日志键整表写入。首次读取或刷新完成前只落本机，避免覆盖尚未合并的远端记录。
+      if (typeof global.cloudStorageRequest === 'function' && (!cloudReady || mergeTask)) {
+        pendingSave = true;
+        scheduleMerge();
+        return;
+      }
+      if (typeof global.queueCloudStorageSave === 'function') {
+        global.queueCloudStorageSave(STORAGE_KEY, entries);
+        pendingSave = false;
+      }
     } catch (err) { /* 云端不可用时忽略 */ }
   }
 
   function mergeById(localList, remoteList) {
-    var map = {};
+    var map = Object.create(null);
     var out = [];
     var all = (Array.isArray(remoteList) ? remoteList : []).concat(Array.isArray(localList) ? localList : []);
     for (var i = 0; i < all.length; i += 1) {
@@ -215,23 +238,30 @@
 
   /* 云端只做并集合并：两边各自离线新增的记录都不会被覆盖掉 */
   function mergeCloud() {
+    mergeScheduled = false;
+    if (mergeTask) return mergeTask;
     if (typeof global.cloudStorageEnabled === 'function' && !global.cloudStorageEnabled()) return;
     if (typeof global.cloudStorageRequest !== 'function') return;
+    cloudReady = false;
     var request;
     try { request = global.cloudStorageRequest(STORAGE_KEY); } catch (err) { return; }
     if (!request || typeof request.then !== 'function') return;
-    request.then(function (remote) {
-      if (!remote || !remote.found || !Array.isArray(remote.value)) return;
-      var remoteList = remote.value.filter(isValidEntry);
-      if (!remoteList.length) return;
-      var localIds = {};
-      entries.forEach(function (item) { localIds[item.id] = true; });
-      var added = remoteList.filter(function (item) { return !localIds[item.id]; });
-      if (!added.length) return;
-      saveLocal(mergeById(entries, remoteList));
-      if (typeof global.queueCloudStorageSave === 'function') global.queueCloudStorageSave(STORAGE_KEY, entries);
-      render();
-    }).catch(function () { /* 离线时静默 */ });
+    var task = Promise.resolve(request).then(function (remote) {
+      if (task !== mergeTask || !remote) return; // 清空前发出的请求已失效
+      if (remote.found !== false && !(remote.found && Array.isArray(remote.value))) return;
+      var remoteList = remote.found ? remote.value.filter(isValidEntry) : [];
+      var localIds = new Set(load().map(function (item) { return item.id; }));
+      var added = remoteList.some(function (item) { return !localIds.has(item.id); });
+      if (added) saveLocal(mergeById(entries, remoteList));
+      cloudReady = true;
+      mergeTask = null;
+      if (added || pendingSave) queueCloud();
+      if (added) render();
+    }).catch(function () { /* 离线时保留本地变更，下一次刷新重试 */ }).finally(function () {
+      if (task === mergeTask) mergeTask = null;
+    });
+    mergeTask = task;
+    return task;
   }
 
   function load() {
@@ -583,8 +613,10 @@
 
   function clear() {
     load();
+    mergeScheduled = false;
+    mergeTask = null;
+    cloudReady = true;
     saveLocal([]);
-    queueCloud();
     record({
       action: 'system',
       target: 'log',
@@ -592,7 +624,6 @@
       summary: '清空维护日志（本地与云端）',
       source: 'system'
     });
-    render();
   }
 
   /* ============================================================
@@ -607,7 +638,7 @@
   function isViewActive() {
     var view = el('view-maintainlog');
     if (!view) return false;
-    return (view.className || '').indexOf('active') >= 0;
+    return /(?:^|\s)active(?:\s|$)/.test(view.className || '');
   }
 
   var filters = { range: '0', action: '', source: '', keyword: '' };
@@ -691,6 +722,7 @@
   }
 
   function renderTable() {
+    if (!isViewActive()) return;
     var body = el('mlog-body');
     var foot = el('mlog-foot');
     if (!body) return;
@@ -718,15 +750,15 @@
     }).join('\n');
     body.innerHTML = html;
     if (foot) {
-      var total = stats().total;
+      var total = entries.length;
       foot.textContent = '显示最近 ' + rows.length + ' 条 / 共 ' + total + ' 条' +
         (rows.length >= 200 ? '（已截断，请用筛选缩小范围）' : '');
     }
   }
 
   function render() {
+    if (!isViewActive()) return;
     load();
-    if (!el('view-maintainlog')) return;
     renderStats();
     renderTable();
   }
@@ -866,10 +898,9 @@
   }
 
   function mount() {
-    load();
     bind();
     render();
-    mergeCloud();
+    if (!cloudReady) scheduleMerge();
     return api;
   }
 

@@ -24,6 +24,38 @@ function setup(events,replacements=[]) {
   return {ctx,els,click,counts:()=>[extracts,parses],focus:()=>focused,report:()=>{click('report');return exported;},enter:()=>{active=true;ctx.window.BTTubeViz.refresh();},unit:value=>filter('unit',value),surface:value=>filter('surface',value)};
 }
 
+test('切换图表和机组复用原始分类，明细不重绘表头，数据失效后重新分类',()=>{
+  const note=(code,desc)=>({code,date:'2025-02',type:'无损检测',desc,sourceId:'n'});
+  const h=setup([measurement(A,'2025-01-01',7),note(A,'发现裂纹'),note(A,'未见裂纹'),note(B,'未见腐蚀')]);
+  const rank=h.els.tubeMarginRanking, matrix=h.els.tubeFindingsMatrix;
+  for (const host of [rank,matrix]) {
+    host.writes=0;
+    Object.defineProperty(host,'innerHTML',{set(html){this.writes++;this.firstChild=html?{}:null;this.html=html;},get(){return this.html;}});
+  }
+  h.enter();
+  assert.equal(h.counts()[1],4);
+  assert.match(h.report().rows[0][4],/确认缺陷 1 项/);
+  assert.doesNotMatch(rank.innerHTML,/待进一步完善确认区/,'仅有否定记录的管段不进入待确认区');
+  h.click('mode','quadrant');
+  assert.equal(rank.writes,1);
+  h.click('mode','hardness');
+  assert.equal(matrix.writes,0);
+  h.click('mode','findings');h.unit('1');
+  assert.equal(h.counts()[1],4);
+  assert.deepEqual(h.report().rows.map(r=>r.slice(1)),[['裂纹','0','2','0']]);
+  const before=rank.writes;
+  h.click('cell',JSON.stringify(['SLB','裂纹']));h.click('clear');
+  assert.equal(rank.writes,before);
+  vm.runInContext("userDB.events[2].desc='未见腐蚀';invalidateTubeDataCache()",h.ctx);
+  h.enter();
+  assert.equal(h.counts()[1],7);
+  assert.match(matrix.innerHTML,/裂纹：确认 1，待核实 0，否定 0/);
+  assert.match(matrix.innerHTML,/腐蚀：确认 0，待核实 0，否定 1/);
+  h.click('mode','quadrant');
+  assert.equal(matrix.innerHTML,'');
+  assert.equal(h.counts()[1],7);
+});
+
 test('local latest daily minima are ranked once per active code; thresholds and service periods remain distinct',()=>{
   const h=setup([
     measurement(A,'2022-03-01',1),measurement(A+'001','2025-03-01',7.2,{sourceId:'sampleA'}),measurement(A,'2025-03-01',7.0,{sourceId:'sampleB'}),

@@ -53,6 +53,8 @@ const code = '1G-DGRQ-GQ-1KJ-L001-D001-Q';
 {
   const { api } = setup(async path => {
     const query = new URLSearchParams(path.split('?')[1]);
+    assert.equal(query.get('tubeCode'), code);
+    assert.equal(query.get('evidenceOnly'), '1');
     assert.equal(Number(query.get('installedAt')), Date.parse('2025-02-01T00:00:00+08:00'));
     return payload();
   }, [{ oldCode: code, newCode: code, date: '2025-01-01' }, { oldCode: code, newCode: code, date: '2025-02-01' }]);
@@ -96,6 +98,22 @@ const code = '1G-DGRQ-GQ-1KJ-L001-D001-Q';
   const result = await api.load(code);
   assert.match(api.toText(result), /没有有效登记/);
   assert.match(api.toText(result), /不能据此判为正常/);
+}
+for (const [legacy, total, expected] of [[true, 0, 'available'], [true, 1, 'unmapped'], [false, 0, 'available'], [false, 1, 'unmapped'], [false, null, 'unmapped']]) {
+  const calls = [];
+  const { api, context } = setup(async path => {
+    calls.push(path);
+    if (path === '/points?limit=1') {
+      if (total === null) throw new Error('unknown total');
+      return { total };
+    }
+    return { tubeEvidence: { status: 'unmapped' }, serverTime: now, ...(legacy ? { byPoint: total ? [{ point }] : [] } : {}) };
+  });
+  context.BTOvertemperature.queryTubeEvidenceFromSeed = () => ({ ...payload(), fromSeed: true });
+  const result = await api.load(code);
+  assert.equal(result.status, expected, 'unmapped is only replaced on a confirmed empty database');
+  assert.equal(result.fromSeed, total === 0);
+  assert.equal(calls.length, legacy ? 1 : 2);
 }
 {
   const data = payload();

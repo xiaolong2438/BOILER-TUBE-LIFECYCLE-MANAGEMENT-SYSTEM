@@ -72,6 +72,36 @@ test('空间热力状态着色：准确区分触阈/确认缺陷、逼近/硬度
   assert.equal(row0[5].status, 'uninspected', '无记录应为 uninspected');
 });
 
+test('高亮只修改当前网格和图例，切换机组或刷新仍重建并保留高亮', () => {
+  const ctx = createSandbox();
+  const host = ctx.document.getElementById('inventorySpatialHost');
+  const api = ctx.window.BTSpatialMap;
+  let writes = 0, html, visits = 0;
+  Object.defineProperty(host, 'innerHTML', { set(value) { writes++; html = value; } });
+  const pills = ['all', 'warn'].map(smFilter => ({ dataset: { smFilter }, setAttribute(k, v) { this[k] = v; } }));
+  const cells = ['warn', 'normal'].map(status => ({ classList: {
+    contains: name => name === `sm-c-${status}`,
+    toggle(name, dim) { visits++; this[name] = dim; }
+  } }));
+  host.querySelectorAll = selector => selector === '[data-sm-filter]' ? pills : cells;
+  const click = (selector, node) => host.onclick({ target: { closest: s => s === selector ? node : null } });
+  api.renderTubeMatrix(host, { unit: '1', sys: 'SLB' });
+  click('[data-sm-filter]', pills[1]);
+  click('[data-sm-filter]', pills[1]);
+  assert.equal(visits, 2);
+  assert.deepEqual(cells.map(c => c.classList['is-dim']), [false, true]);
+  assert.deepEqual(pills.map(p => p['aria-pressed']), ['false', 'true']);
+  assert.equal(writes, 1);
+  click('[data-sm-unit]', { dataset: { smUnit: '2' } });
+  assert.match(html, /data-sm-code="2G-SLB/);
+  assert.match(html, /sm-c-uninspected is-dim/);
+  api.refreshInventorySpatial();
+  assert.equal(writes, 3);
+  click('[data-sm-filter]', pills[0]);
+  assert.deepEqual(cells.map(c => c.classList['is-dim']), [false, false]);
+  assert.equal(writes, 3);
+});
+
 test('单管四轨同步时间轴：换管前后壁厚不连线、月精度不进壁厚折线、超温无数据时不假定零超温', () => {
   const code = '1G-SLB-WB-F000-R010-Q';
   const events = [

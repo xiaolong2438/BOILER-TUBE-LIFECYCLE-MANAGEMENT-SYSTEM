@@ -51,12 +51,19 @@
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 12000);
         try {
-          const query = new URLSearchParams({ tubeCode: id.code });
+          const query = new URLSearchParams({ tubeCode: id.code, evidenceOnly: '1' });
           if (id.installedAt !== null) query.set('installedAt', String(id.installedAt));
-          let payload = await global.BTOvertemperature.request('/summary?' + query, { signal: controller.signal });
-          if (payload?.tubeEvidence?.status === 'unmapped' && (!Array.isArray(payload?.byPoint) || payload.byPoint.length === 0) && typeof global.BTOvertemperature.queryTubeEvidenceFromSeed === 'function') {
+          const request = path => global.BTOvertemperature.request(path, { signal: controller.signal }, () => version === generation);
+          let payload = await request('/summary?' + query);
+          if (payload?.tubeEvidence?.errors?.length) throw new Error(payload.tubeEvidence.errors.join('；'));
+          if (payload?.tubeEvidence?.status === 'unmapped' && !payload.byPoint?.length && typeof global.BTOvertemperature.queryTubeEvidenceFromSeed === 'function') {
             const seedPayload = global.BTOvertemperature.queryTubeEvidenceFromSeed(id.code, id.installedAt);
-            if (seedPayload?.tubeEvidence && seedPayload.tubeEvidence.status !== 'unmapped') payload = seedPayload;
+            if (seedPayload?.tubeEvidence && seedPayload.tubeEvidence.status !== 'unmapped' && !seedPayload.tubeEvidence.errors?.length) {
+              // 旧接口返回全库 byPoint，精简接口省略该字段，不能把未映射误判为空库。
+              const empty = Array.isArray(payload.byPoint) ? payload.byPoint.length === 0 :
+                await request('/points?limit=1').then(page => page.total === 0, () => false);
+              if (empty) payload = seedPayload;
+            }
           }
           if (!payload?.tubeEvidence || !['available', 'unmapped', 'no-records'].includes(payload.tubeEvidence.status)) {
             throw new Error('共享接口未返回完整管段温度摘要，请检查服务版本。');

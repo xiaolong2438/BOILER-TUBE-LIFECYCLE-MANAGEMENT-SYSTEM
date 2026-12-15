@@ -20,7 +20,7 @@ const NAMES = [
   'cloudEventContentKey', 'cloudEventKey', 'cloudReplacementKey', 'mergeCountNotice',
   'mergeUserDBValues', 'mergeMaterialValues', 'mergeDrawingMetaValues', 'mergeCloudValue',
   'currentCloudValue', 'applyCloudValue', 'notifyCloudMerge', 'saveCloudValueWithMerge', 'saveCloudValueAttempt', 'enqueueCloudStorageWrite',
-  'flushCloudStorageSave', 'queueCloudStorageSave', 'cloudStorageWrite', 'cloudStorageRequest',
+  'flushCloudStorageSave', 'queueCloudStorageSave', 'cloudStorageWrite', 'cloudStorageRequest', 'validCloudVersion', 'parseCloudTime',
   'normalizeDrawingMeta', 'cloudValuesEqual', 'validCloudValue', 'readCloudBaseline', 'rememberCloudBaseline',
   'mergeCloudSnapshots', 'recordCloudMergeConflict', 'readCurrentCloudSnapshot'
 ];

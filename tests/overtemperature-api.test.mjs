@@ -37,6 +37,9 @@ function fixture(t, migrate = true) {
 async function call(db, handler, method, path, body, actor = 'alice', params = {}) {
   const request = new Request('https://synthetic.example/api/temperature/' + path, { method, headers: { ...(actor ? { Cookie: 'bt_session=session-' + actor } : {}), 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   const response = await handler({ env: { DB: db }, request, params });
+  if (method === 'GET' && response.ok && process.env.TEMPERATURE_BENCH !== '1') {
+    assert.match(response.headers.get('Server-Timing') || '', /db;dur=\d+\.\d+, compute;dur=\d+\.\d+/);
+  }
   return { status: response.status, body: await response.json() };
 }
 function region(sys = 'SLB') {
@@ -244,6 +247,16 @@ test('append-only configs preserve historic system evidence and cannot cut exist
   assert.equal(historical.body.configs.length, 2);
   const historicSummary = await call(db, summaryGet, 'GET', 'summary?sys=SLB');
   assert.equal(historicSummary.body.summary.durationMs, 2 * HOUR);
+  const recent = await addRecord(db, record('recent', 'p1', BASE + 5 * HOUR, BASE + 6 * HOUR, { configId: 'c-next' }));
+  assert.equal(recent.status, 200);
+  for (const [sys, expected] of [['SLB', 'r1'], ['GGRQ', 'recent']]) {
+    const page = await call(db, recordsGet, 'GET', `records?sys=${sys}`);
+    assert.deepEqual(page.body.items.map(r => r.id), [expected]);
+    assert.deepEqual(page.body.configs.map(c => c.id), ['c-p1', 'c-next']);
+    const summary = await call(db, summaryGet, 'GET', `summary?sys=${sys}`);
+    assert.equal(summary.body.summary.recordCount, 1);
+    assert.equal(summary.body.byPoint[0].configs.length, 2);
+  }
   const stale = await addRecord(db, record('r2', 'p1', BASE + 5 * HOUR, BASE + 6 * HOUR));
   assert.equal(stale.status, 422);
 });
@@ -297,6 +310,27 @@ test('keyset pagination includes all multi-point records and full summary unions
   const firstPage = await call(db, recordsGet, 'GET', 'records?limit=1');
   const wrongScope = await call(db, recordsGet, 'GET', 'records?unit=2&limit=1&cursor=' + encodeURIComponent(firstPage.body.nextCursor));
   assert.equal(wrongScope.status, 400);
+});
+
+test('literal keyword, point state and half-open windows preserve overlapping and open intervals', async t => {
+  const { db } = fixture(t);
+  await seed(db, [point('p1', { name: 'Écran%_?[*]北' }), point('p2', { active: false })]);
+  const from = BASE + 2 * HOUR, to = BASE + 4 * HOUR;
+  for (const item of [record('overlap'), record('ends', 'p1', BASE, from), record('starts', 'p1', to, to + HOUR),
+    record('open', 'p1', BASE, null), ...[from - 1, from, to].map(at => record('obs-' + at, 'p1', at, null, { kind: 'observation' }))]) {
+    assert.equal((await addRecord(db, item)).status, 200);
+  }
+  for (const keyword of ['éCRAN%_?[*]北', '%_', '?', '[*]', 'synTH-P1']) {
+    const query = `q=${encodeURIComponent(keyword)}&from=${from}&to=${to}`;
+    const points = await call(db, pointsGet, 'GET', 'points?' + query);
+    assert.deepEqual(points.body.items.map(p => p.id), ['p1']);
+    const result = await call(db, recordsGet, 'GET', 'records?' + query);
+    assert.deepEqual(result.body.items.map(r => r.id), ['obs-' + from, 'open', 'overlap']);
+    assert.equal(result.body.total, 3);
+  }
+  assert.equal((await call(db, recordsGet, 'GET', 'records?active=0')).body.total, 0);
+  const active = await call(db, pointsGet, 'GET', 'points?active=false');
+  assert.deepEqual(active.body.items.map(p => p.id), ['p2']);
 });
 
 test('record corrections and void preserve before/after actor history and enforce revisions', async t => {
@@ -423,6 +457,129 @@ test('point and history keyset pages have complete unique totals and page config
   assert.equal(new Set(ids).size, 3);
 });
 
+// Populate all four tables directly so read tests do not benchmark write snapshots.
+function queryFixture(db, size) {
+  const insertPoint = db.sql.prepare('INSERT INTO temperature_points VALUES (?, ?, ?, ?, 1, 1, 1, ?, ?, ?)');
+  const insertConfig = db.sql.prepare('INSERT INTO temperature_configs VALUES (?, ?, ?, 1, ?)');
+  const insertRecord = db.sql.prepare('INSERT INTO temperature_records VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)');
+  const insertAudit = db.sql.prepare("INSERT INTO temperature_audit VALUES (?, ?, ?, 'record', 'create', NULL, ?, 'seed', 'alice', ?, ?)");
+  const template = point();
+  db.sql.exec('BEGIN');
+  for (let n = 1; n <= size; n++) {
+    const key = String(n).padStart(5, '0');
+    const { config, ...p } = { ...template, id: 'p' + key, tag: 'TAG-' + key, revision: 1 };
+    const c = { ...config, id: 'c-' + p.id, pointId: p.id, revision: 1 };
+    const r = { ...record('r' + key, p.id), revision: 1, status: 'active' };
+    insertPoint.run(p.id, p.unit, p.tag, p.measurementType, BASE, BASE, JSON.stringify(p));
+    insertConfig.run(c.id, p.id, BASE, JSON.stringify(c));
+    insertRecord.run(r.id, p.id, c.id, r.kind, r.startAt, r.endAt, r.status, BASE, BASE, JSON.stringify(r));
+    insertAudit.run('a' + key, r.id, p.id, JSON.stringify(r), BASE, 'req' + key);
+  }
+  db.sql.exec('COMMIT');
+}
+
+// Run the identical handler benchmark on either revision with TEMPERATURE_BENCH=1.
+if (process.env.TEMPERATURE_BENCH === '1') test('temperature query benchmark', async t => {
+  const { db } = fixture(t);
+  queryFixture(db, 5000);
+  const code = core.expandRegion(region(), '1', core.MATRIX, 1000).codes[0];
+  const tube = 'summary?pointId=p05000&tubeCode=' + encodeURIComponent(code);
+  for (const [handler, path] of [[pointsGet, 'points?pointId=p05000'], [recordsGet, 'records?pointId=p05000'],
+    [historyGet, 'history?entityId=p05000'], [summaryGet, 'summary?pointId=p05000'], [summaryGet, tube], [summaryGet, tube + '&evidenceOnly=1']]) {
+    const times = [];
+    for (let i = 0; i < 9; i++) {
+      const start = performance.now();
+      const result = await call(db, handler, 'GET', path);
+      if (i >= 2) times.push(performance.now() - start);
+      assert.equal(result.status, 200);
+      if (handler !== summaryGet) assert.equal(result.body.total, 1);
+      if (path.startsWith(tube)) assert.equal(result.body.tubeEvidence.summary.recordCount, 1);
+    }
+    t.diagnostic(`${path} median ${times.sort((a, b) => a - b)[3].toFixed(2)} ms`);
+  }
+});
+
+test('20001 rows per table: narrow reads use indexes, page-sized results and one transaction', async t => {
+  const { db } = fixture(t);
+  queryFixture(db, 20001);
+  const batch = db.batch.bind(db);
+  let plans = [], sizes = [];
+  db.batch = async statements => {
+    plans.push(statements.map(({ sql, args }) => db.sql.prepare('EXPLAIN QUERY PLAN ' + sql).all(...args).map(r => r.detail).join('\n')));
+    const results = await batch(statements);
+    sizes.push(results.map(r => r.results.length));
+    return results;
+  };
+  const check = async (handler, path, expectedSizes) => {
+    plans = []; sizes = [];
+    const { status, body } = await call(db, handler, 'GET', path);
+    assert.equal(status, 200, JSON.stringify(body));
+    assert.deepEqual(sizes, [expectedSizes]);
+    assert.doesNotMatch(plans[0].join('\n'), /SCAN (?:p\b|r\b|temperature_(?:points|records|configs|audit)\b)/);
+    if (handler !== summaryGet) assert.equal(body.total, 1);
+    return body;
+  };
+  const p = await check(pointsGet, 'points?pointId=p20001', [1, 2]);
+  assert.equal(p.configs[0].id, 'c-p20001');
+  assert.match(plans[0][1], /SEARCH p USING .*\(id=\?\)/);
+  assert.match(plans[0][1], /SEARCH temperature_configs USING .*\(point_id=\?\)/);
+  const r = await check(recordsGet, `records?pointId=p20001&from=${BASE + 2 * HOUR}&to=${BASE + 4 * HOUR}`, [1, 3]);
+  assert.equal(r.items[0].id, 'r20001');
+  for (const plan of plans[0]) assert.match(plan, /SEARCH r USING INDEX idx_temperature_records_point_time \(point_id=\? AND start_at<\?\)/);
+  const h = await check(historyGet, 'history?entityId=p20001', [1, 1]);
+  assert.equal(h.items[0].id, 'a20001');
+  assert.match(plans[0][1], /idx_temperature_audit_entity_time/);
+  assert.match(plans[0][1], /idx_temperature_audit_point_time/);
+  assert.doesNotMatch(plans[0][1], /TEMP B-TREE/);
+  const s = await check(summaryGet, 'summary?pointId=p20001&sys=SLB', [1, 1, 1]);
+  assert.equal(s.summary.recordCount, 1);
+  for (const [handler, path] of [[pointsGet, 'points'], [recordsGet, 'records']]) {
+    const { body } = await call(db, handler, 'GET', path + '?limit=1');
+    assert.equal(body.total, 20001);
+    assert.equal(body.configs.length, 1);
+    assert.equal(body.configs[0].pointId, 'p00001');
+    if (handler === recordsGet) {
+      assert.equal(body.points.length, 1);
+      assert.match(plans.at(-1)[1], /idx_temperature_records_status_id/);
+    }
+    assert.ok(body.nextCursor);
+  }
+  db.sql.exec("UPDATE temperature_audit SET point_id = 'p20001' WHERE point_id <> 'p20001'");
+  const first = await call(db, historyGet, 'GET', 'history?entityId=p20001&limit=1');
+  const next = await call(db, historyGet, 'GET', 'history?entityId=p20001&limit=2&cursor=' + first.body.nextCursor);
+  assert.equal(next.body.total, 20001);
+  assert.deepEqual(next.body.items.map(item => item.id), ['a20000', 'a19999']);
+});
+
+test('100 ids with all filters and changed page size fit the D1 bind limit without omissions', async t => {
+  const { db } = fixture(t);
+  queryFixture(db, 101);
+  const batch = db.batch.bind(db);
+  db.batch = async statements => {
+    for (const statement of statements) assert.ok(statement.args.length <= 100);
+    return batch(statements);
+  };
+  const ids = Array.from({ length: 100 }, (_, i) => 'p' + String(i + 2).padStart(5, '0'));
+  const q = `pointId=${ids.join(',')}&pointId=${ids[0]}&unit=1&sys=SLB&active=1&q=tAg-&from=${BASE + 2 * HOUR}&to=${BASE + 4 * HOUR}`;
+  for (const [handler, path] of [[pointsGet, 'points'], [recordsGet, 'records']]) {
+    const first = await call(db, handler, 'GET', `${path}?${q}&limit=1`);
+    assert.equal(first.body.total, 100);
+    assert.deepEqual(first.body.configs.map(c => c.pointId), ids.slice(0, 1));
+    const last = await call(db, handler, 'GET', `${path}?limit=100&${q}&cursor=${first.body.nextCursor}`);
+    assert.equal(last.body.total, 100);
+    assert.equal(last.body.nextCursor, null);
+    assert.deepEqual([...first.body.items, ...last.body.items].map(item => item.pointId || item.id), ids);
+    assert.deepEqual(last.body.configs.map(c => c.pointId), ids.slice(1));
+    if (handler === recordsGet) assert.deepEqual(last.body.points.map(p => p.id), ids.slice(1));
+    const tooMany = await call(db, handler, 'GET', `${path}?${q}&pointId=p00001`);
+    assert.equal(tooMany.status, 400);
+  }
+  const result = await call(db, summaryGet, 'GET', `summary?${q}&limit=1`);
+  assert.equal(result.body.byPoint.length, 100);
+  assert.equal(result.body.summary.recordCount, 100);
+  assert.equal(result.body.summary.durationMs, HOUR);
+});
+
 test('summary rejects an oversized data set explicitly rather than silently truncating', async t => {
   const { db } = fixture(t);
   await seed(db);
@@ -460,6 +617,15 @@ test('tube evidence reuses core matching across historical configs and installat
   assert.equal(response.body.tubeEvidence.summary.durationMs, HOUR);
   assert.equal(response.body.tubeEvidence.areaSummary.durationMs, 2 * HOUR);
   assert.equal(response.body.tubeEvidence.summary.partialPeak, true);
+  const light = await call(db, summaryGet, 'GET', 'summary?evidenceOnly=1&tubeCode=' + encodeURIComponent(tubeCode) + '&installedAt=' + (BASE + 2 * HOUR));
+  assert.deepEqual(Object.keys(light.body).sort(), ['serverTime', 'tubeEvidence']);
+  assert.ok(Number.isSafeInteger(light.body.serverTime));
+  assert.deepEqual(light.body.tubeEvidence, response.body.tubeEvidence);
+  const missing = await call(db, summaryGet, 'GET', 'summary?evidenceOnly=1');
+  assert.ok(missing.body.byPoint && missing.body.summary);
+  const unmapped = await call(db, summaryGet, 'GET', 'summary?evidenceOnly=1&unit=2&tubeCode=' + encodeURIComponent(tubeCode));
+  assert.equal(unmapped.body.tubeEvidence.status, 'unmapped');
+  assert.equal(unmapped.body.byPoint, undefined);
 });
 
 test('server assigns record config when omitted and retains original metadata on correction', async t => {

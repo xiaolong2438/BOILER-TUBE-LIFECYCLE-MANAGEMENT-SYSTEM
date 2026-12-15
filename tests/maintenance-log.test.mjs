@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 /**
- * 维护记录（操作日志）单测：只测领域与存储行为，不依赖 DOM。
+ * 维护记录（操作日志）单测：领域、存储和模拟视图的渲染与同步时序。
  * 另外做静态契约校验：主应用的写入点必须真的挂了日志钩子。
  */
 const here = dirname(fileURLToPath(import.meta.url));
@@ -306,10 +306,96 @@ check("无变化时不产生日志（避免刷屏）", () => {
   assert.equal(log.stats().total, 0);
 });
 
+function mountLog(idle = true) {
+  const { log, sandbox, store } = boot();
+  const scheduled = [], requests = [], saves = [], writes = [];
+  const view = { className: 'view inactive' };
+  const refresh = { addEventListener(type, handler) { this[type] = handler; } };
+  const host = { set innerHTML(html) { writes.push(html); } };
+  const nodes = { 'view-maintainlog': view, 'mlog-refresh': refresh, 'mlog-stats': host, 'mlog-body': host };
+  sandbox.document = { getElementById: id => nodes[id] };
+  sandbox[idle ? 'requestIdleCallback' : 'setTimeout'] = (fn, wait) => scheduled.push({ fn, wait });
+  sandbox.cloudStorageRequest = () => new Promise(resolve => requests.push(resolve));
+  sandbox.queueCloudStorageSave = (key, rows) => saves.push(Array.from(rows, row => row.id));
+  store[log.STORAGE_KEY] = JSON.stringify([{ id: 'local', at: 1, summary: '本机历史' }]);
+  log.mount();
+  return { log, store, scheduled, requests, saves, writes, view, refresh };
+}
+
+check('隐藏日志保留实时采集，空闲合并等待期间的新增与云端历史，进入后才绘制', async () => {
+  const { log, store, scheduled, requests, saves, writes, view } = mountLog();
+  log.mount();
+  log.hook('system', { summary: '后台采集' });
+  assert.equal(JSON.parse(store[log.STORAGE_KEY]).length, 2);
+  assert.equal(scheduled.length, 1);
+  assert.ok(scheduled[0].wait.timeout > 0);
+  assert.equal(requests.length, 0);
+  scheduled[0].fn();
+  log.record({ id: 'during', at: 3, summary: '请求期间新增' });
+  assert.equal(saves.length, 0);
+  const task = log.mergeCloud();
+  assert.equal(requests.length, 1);
+  requests[0]({ found: true, value: [{ id: 'cloud', at: 2, summary: '远端历史' }, { id: 'local', at: 1, summary: '本机历史' }] });
+  await task;
+  assert.equal(saves.length, 1);
+  assert.deepEqual(saves[0].slice(1), ['during', 'cloud', 'local']);
+  assert.equal(writes.length, 0);
+  view.className = 'view active';
+  log.render();
+  assert.equal(writes.length, 2);
+  assert.match(writes[1], /后台采集[\s\S]*请求期间新增[\s\S]*远端历史[\s\S]*本机历史/);
+});
+
+check('手动刷新抢先执行并复用在途请求，读取失败后保留本地新增直到成功', async () => {
+  const { log, scheduled, requests, saves, view, refresh, writes } = mountLog(false);
+  assert.ok(scheduled[0].wait > 0);
+  view.className = 'view active';
+  refresh.click();
+  assert.equal(requests.length, 1);
+  assert.match(writes[1], /本机历史/);
+  scheduled[0].fn();
+  log.record({ id: 'new', summary: '本机新增' });
+  requests[0](null);
+  await log.mergeCloud();
+  assert.equal(requests.length, 1);
+  assert.equal(saves.length, 0);
+  refresh.click();
+  requests[1]({ found: false });
+  await log.mergeCloud();
+  assert.deepEqual(saves, [['new', 'local']]);
+});
+
+check('空闲拉取没有新增时不回写，手动刷新合并新记录并立即展示', async () => {
+  const { log, scheduled, requests, saves, writes, view, refresh } = mountLog();
+  scheduled[0].fn();
+  requests[0]({ found: true, value: [{ id: 'local', at: 1 }] });
+  await log.mergeCloud();
+  assert.equal(saves.length, 0);
+  assert.equal(writes.length, 0);
+  view.className = 'view active';
+  refresh.click();
+  requests[1]({ found: true, value: [{ id: 'extra', at: 2, summary: '刷新取得的记录' }] });
+  await log.mergeCloud();
+  assert.match(writes.at(-1), /刷新取得的记录[\s\S]*本机历史/);
+  assert.deepEqual(saves, [['extra', 'local']]);
+});
+
+check('清空后丢弃旧的云端响应，保留清空操作留痕', async () => {
+  const { log, requests, saves, writes } = mountLog();
+  const task = log.mergeCloud();
+  log.clear();
+  requests[0]({ found: true, value: [{ id: 'old', at: 1 }] });
+  await task;
+  assert.equal(log.stats().total, 1);
+  assert.match(log.list()[0].summary, /清空维护日志/);
+  assert.deepEqual(saves, [[log.list()[0].id]]);
+  assert.equal(writes.length, 0);
+});
+
 /* ---------------- run ---------------- */
 
 for (const [name, fn] of checks) {
-  fn();
+  await fn();
   console.log("ok - " + name);
 }
 console.log("ok - maintenance log: " + checks.length + "/" + checks.length + " checks passed");

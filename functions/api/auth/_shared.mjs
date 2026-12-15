@@ -3,6 +3,7 @@ export function jsonResponse(payload, init = {}) {
     ...init,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
       ...(init.headers || {})
     }
   });
@@ -35,9 +36,28 @@ export function sqliteTimestamp(date) {
   return date.toISOString().slice(0, 19).replace('T', ' ');
 }
 
-export async function getSession(env, request) {
+// Pages shares data across next() but may clone the Request for each handler.
+const middlewareAuth = Symbol('middlewareAuth');
+
+export async function withSession({ data, env, request, next }, session) {
+  if(!data) return next();
+  // Keep the grant out of copies made with object spread or Object.assign.
+  Object.defineProperty(data, middlewareAuth, {
+    configurable: true,
+    value: { db: env.DB, token: getCookie(request, 'bt_session'), session }
+  });
+  try {
+    return await next();
+  } finally {
+    delete data[middlewareAuth];
+  }
+}
+
+export async function getSession(env, request, data) {
   const token = getCookie(request, 'bt_session');
   if(!token) return null;
+  const auth = data?.[middlewareAuth];
+  if(auth && auth.db === env.DB && auth.token === token) return auth.session;
   const row = await env.DB.prepare(
     'SELECT sessions.username, users.role, sessions.expires_at FROM sessions JOIN users ON users.username = sessions.username WHERE token = ? AND expires_at > CURRENT_TIMESTAMP'
   ).bind(token).first();
@@ -48,8 +68,8 @@ const WRITE_ROLES = new Set(['user', 'editor', 'admin']);
 
 /* 权限只能取自当前会话关联的用户表，不能接受 URL、请求头或请求体中的角色声明。
    旧版 user 继续可编辑；viewer 与未知角色均不能写入。自己的密码管理独立授权。 */
-export async function authorizeSession(env, request, { write = false } = {}) {
-  const session = await getSession(env, request);
+export async function authorizeSession(env, request, { write = false, data } = {}) {
+  const session = await getSession(env, request, data);
   if(!session?.username) {
     return { session: null, response: jsonResponse({ error: '请先登录', code: 'UNAUTHORIZED' },
       { status: 401, headers: { 'Cache-Control': 'no-store' } }) };

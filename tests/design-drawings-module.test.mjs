@@ -328,7 +328,7 @@ for (const [sys, name, first, last, spec, material] of [
 // 云端启动同步：元数据/内容分离后只拉元数据；旧格式内容逐张迁移
 assert.match(js, /readCurrentCloudSnapshot\(DESIGN_DRAWINGS_META_KEY\)/, "bootstrap 应读取并核对图纸元数据快照");
 assert.match(js, /await syncDesignDrawingsFromCloud\(remoteDrawingMeta, remoteLegacyDrawings\)/, "bootstrap 应等待元数据同步");
-assert.match(js, /remoteDrawingMeta\?\.found === false[\s\S]*?cloudStorageRequest\(DESIGN_DRAWINGS_KEY\)/, "仅元数据缺失时才读取旧键");
+assert.match(js, /remoteDrawingMeta\.found === false && !remoteDrawingMeta\.noLegacy[\s\S]*?cloudStorageRequest\(DESIGN_DRAWINGS_KEY\)/, "仅元数据缺失时才读取旧键");
 assert.match(js, /图纸元数据已排队同步云端/, "本机配额不足时只提示元数据排队，不再假称内容已存云端");
 
 const normalizeFn = js.slice(js.indexOf("function normalizeDrawingMeta"), js.indexOf("function drawingContentKey"));

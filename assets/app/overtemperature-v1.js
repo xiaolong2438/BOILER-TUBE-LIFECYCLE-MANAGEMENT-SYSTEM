@@ -35,10 +35,16 @@
   let analysisView = 'overview';
   let timeline = null; // Snapshot backing the currently rendered lanes, detail and report.
   let timelineSelection = null;
+  // 只保留当前条件的一份完整摘要，翻页和切换视图不延长有效期。
+  const SUMMARY_TTL_MS = 15000;
+  let summaryAt = 0;
+  let summaryPending = false;
   let summaryScope = null;
   const hiddenTimelinePoints = new Set();
   let refreshFlight = null;
+  let summaryFlight = null;
   let optionsFlight = null;
+  let optionError = '';
   let importLoad = null;
   const core = () => window.BTOvertemperatureCore;
   const seedApi = () => window.BTOvertemperatureSeed && typeof window.BTOvertemperatureSeed.getSnapshot === 'function' ? window.BTOvertemperatureSeed : null;
@@ -73,7 +79,7 @@
     return String(error || '未知错误');
   }
   function fail(message) { const e = new Error(message); e.status = 0; return e; }
-  async function request(path, options) {
+  async function request(path, options, current = () => true) {
     if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//') || path.includes('..')) throw fail('请求路径必须为温度模块内的相对路径');
     const input = options || {};
     const headers = Object.assign({ Accept: 'application/json' }, input.headers || {});
@@ -91,7 +97,8 @@
         const e = new Error(message + '（HTTP ' + response.status + '）'); e.status = response.status; e.details = data; throw e;
       }
       if (!data || typeof data !== 'object' || Array.isArray(data)) throw fail('接口响应不完整，无法确认共享结果；请保留草稿重试');
-      if (finite(data.serverTime)) { S.serverTime = data.serverTime; S.syncedAt = Date.now(); }
+      if (input.method && !/^(GET|HEAD)$/i.test(input.method)) invalidateReads();
+      if (finite(data.serverTime) && current() && (!finite(S.serverTime) || data.serverTime >= S.serverTime)) { S.serverTime = data.serverTime; S.syncedAt = Date.now(); }
       return data;
     } catch (e) {
       if (e.status === undefined) { const network = fail(e.name === 'AbortError' ? '请求超时，共享结果未确认；保留草稿后可用同一请求重试' : '无法连接共享服务，请检查网络后重试；草稿尚未共享'); network.details = { cause: e.message }; throw network; }
@@ -171,8 +178,9 @@
     if (!S.root) return;
     const missing = !core();
     const seed = seedApi();
+    const loading = S.busy || summaryPending;
     const seedBanner = S.usingSeed && seed && S.serverEmpty && !S.syncingSeed ? action('同步基线到共享库', 'syncIplat') : '';
-    S.root.querySelector('#ot-sync').innerHTML = missing ? '<div class="ot-alert" role="alert">核心校验模块未加载。请确认 assistant-core → overtemperature-core → overtemperature 的加载顺序后重载页面。' + action('重新检查', 'refresh') + '</div>' : (S.error ? '<div class="ot-alert" role="alert">' + esc(S.error) + ' ' + action('重试读取', 'refresh') + '<small>读取失败的数据不作为当前共享结果；本机草稿不参与统计。</small></div>' : '') + '<span class="ot-sync-dot' + (S.busy || S.syncingSeed ? ' ot-loading' : '') + '"></span><span>' + (S.busy ? '正在读取共享服务…' : S.syncingSeed ? '正在批量写入共享数据库…' : S.usingSeed ? '预置基线 · ' + esc(seed?.meta?.monthRange || 'iplat_hourly') : S.syncedAt ? '最近服务端响应：' + esc(time(S.serverTime)) : '进入本页后读取共享数据') + '</span>' + seedBanner + (S.notice ? '<p class="ot-notice">' + esc(S.notice) + '</p>' : '');
+    S.root.querySelector('#ot-sync').innerHTML = missing ? '<div class="ot-alert" role="alert">核心校验模块未加载。请确认 assistant-core → overtemperature-core → overtemperature 的加载顺序后重载页面。' + action('重新检查', 'refresh') + '</div>' : (S.error ? '<div class="ot-alert" role="alert">' + esc(S.error) + ' ' + action('重试读取', 'refresh') + '<small>读取失败的数据不作为当前共享结果；本机草稿不参与统计。</small></div>' : '') + '<span class="ot-sync-dot' + (loading || S.syncingSeed ? ' ot-loading' : '') + '"></span><span>' + (loading ? (S.busy ? '正在读取共享服务…' : '正在读取共享累计…') : S.syncingSeed ? '正在批量写入共享数据库…' : S.usingSeed ? '预置基线 · ' + esc(seed?.meta?.monthRange || 'iplat_hourly') : S.syncedAt ? '最近服务端响应：' + esc(time(S.serverTime)) : '进入本页后读取共享数据') + '</span>' + seedBanner + (S.notice ? '<p class="ot-notice">' + esc(S.notice) + '</p>' : '');
     S.root.setAttribute('aria-busy', String(S.busy || S.syncingSeed));
   }
   function renderFilters() {
@@ -203,6 +211,7 @@
   function renderOptionStatus() {
     const el = S.root && S.root.querySelector('#ot-option-status');
     if (!el) return;
+    if (optionError) { el.innerHTML = ' 测点选项读取失败：' + esc(optionError) + ' ' + action('重试加载选项', 'moreOptions'); return; }
     el.innerHTML = S.optionsLoaded ? ' 测点选项已分页加载 ' + S.options.size + (finite(S.optionTotal) ? ' / ' + S.optionTotal : '') + ' 个。' + (S.optionCursor ? action('加载更多测点选项', 'moreOptions') : '') + ' 服务端统计不会因选项分页截断。' : ' 测点选项尚未读取。';
   }
   function renderToolbar() {
@@ -224,8 +233,12 @@
     if (from != null && to != null && from >= to) throw fail('结束时间必须晚于开始时间');
     return { unit: f.unit, sys: f.sys, pointId: f.pointId, q: f.q.trim(), from, to };
   }
-  function selectSeedPoints(seed, q) {
-    const sysSet = q.sys ? new Set(seed.configs.filter(c => (c.regions || []).some(r => canonicalSys(r.sys) === canonicalSys(q.sys))).map(c => c.pointId)) : null;
+  function seedSystemConfigs(seed, q) {
+    if (!q.sys) return null;
+    return new Set(seed.configs.filter(c => (c.regions || []).some(r => canonicalSys(r.sys) === canonicalSys(q.sys))).map(c => c.id));
+  }
+  function selectSeedPoints(seed, q, systemConfigs = seedSystemConfigs(seed, q)) {
+    const sysSet = systemConfigs && new Set(seed.configs.filter(c => systemConfigs.has(c.id)).map(c => c.pointId));
     const ids = q.pointId ? new Set(String(q.pointId).split(',').filter(Boolean)) : null;
     const kw = String(q.q || '').trim().toLowerCase();
     return seed.points.filter(p =>
@@ -245,16 +258,18 @@
   function buildSeedSummary(q, tubeCode) {
     const seed = seedApi().getSnapshot();
     const nowAt = now();
-    const pts = selectSeedPoints(seed, q);
+    const systemConfigs = seedSystemConfigs(seed, q);
+    const pts = selectSeedPoints(seed, q, systemConfigs);
     const ptIds = new Set(pts.map(p => p.id));
     const cfgs = seed.configs.filter(c => ptIds.has(c.pointId));
-    const recs = seed.records.filter(r => ptIds.has(r.pointId) && r.status === 'active');
+    const recs = seed.records.filter(r => ptIds.has(r.pointId) && r.status === 'active' && (!systemConfigs || systemConfigs.has(r.configId)));
     const win = { from: q.from ?? undefined, to: q.to ?? undefined };
     const summary = core().summarize(recs, cfgs, win);
-    const byPtMap = new Map();
+    const byPtMap = new Map(), versionsByPoint = new Map();
+    cfgs.forEach(c => { if (!versionsByPoint.has(c.pointId)) versionsByPoint.set(c.pointId, []); versionsByPoint.get(c.pointId).push(c); });
     recs.forEach(r => { if (!byPtMap.has(r.pointId)) byPtMap.set(r.pointId, []); byPtMap.get(r.pointId).push(r); });
     const byPoint = pts.map(p => {
-      const versions = cfgs.filter(c => c.pointId === p.id);
+      const versions = versionsByPoint.get(p.id) || [];
       const own = byPtMap.get(p.id) || [];
       return {
         point: clone(p),
@@ -265,7 +280,7 @@
     });
     const out = { summary, byPoint, durationSemantics: 'union_across_points_not_sum', lifetimeSemantics: 'per_exact_unit_tag_since_commissioning', serverTime: nowAt, fromSeed: true };
     if (tubeCode) {
-      out.tubeEvidence = core().summarizeTube(tubeCode, seed.points, seed.configs, seed.records, { ...win, installedAt: q.installedAt, now: nowAt });
+      out.tubeEvidence = core().summarizeTube(tubeCode, pts, cfgs, recs, { ...win, installedAt: q.installedAt, now: nowAt });
     }
     return out;
   }
@@ -278,12 +293,13 @@
   }
   function buildSeedRecordsPage(q, cursor) {
     const seed = seedApi().getSnapshot();
-    const pts = selectSeedPoints(seed, q);
+    const systemConfigs = seedSystemConfigs(seed, q);
+    const pts = selectSeedPoints(seed, q, systemConfigs);
     const ids = new Set(pts.map(p => p.id));
     const recs = seed.records.filter(r =>
-      ids.has(r.pointId) &&
+      ids.has(r.pointId) && (!systemConfigs || systemConfigs.has(r.configId)) &&
       (q.to == null || r.startAt < q.to) &&
-      (q.from == null || r.endAt == null || r.endAt > q.from)
+      (q.from == null || (r.kind === 'observation' ? r.startAt >= q.from : r.endAt == null || r.endAt > q.from))
     ).sort((a, b) => b.startAt - a.startAt || (a.id < b.id ? -1 : 1));
     const page = paginateSeed(recs, cursor, PAGE_SIZE);
     const pagePtIds = new Set(page.items.map(r => r.pointId));
@@ -311,40 +327,80 @@
     S.syncingSeed = true; S.error = ''; S.notice = ''; renderSync(); renderToolbar();
     try {
       const res = await request('/sync-iplat', { method: 'POST', body: { requestId: 'sync-iplat-' + uid() } });
-      S.usingSeed = false; S.serverEmpty = false; S.optionsLoaded = false; S.allPointsLoaded = false;
+      S.allPointsLoaded = false;
       S.notice = '已同步 iplat_hourly 超温基线至共享库：新增测点 ' + count(res.createdPoints) + ' 个、映射配置 ' + count((res.createdConfigs || 0) + (res.upgradedMappings || 0)) + ' 项、新增超温事件 ' + count(res.createdRecords) + ' 条（跳过已有 ' + count(res.skippedRecords) + ' 条）。';
       resetPage();
       window.dispatchEvent?.(new window.CustomEvent('bt-temperature-changed'));
-      await refresh({ force: true });
+      await refresh({ force: true, invalidateOptions: true });
     } catch (e) {
       S.error = '同步共享数据库未完成：' + e.message;
     } finally {
       S.syncingSeed = false; renderSync(); renderToolbar();
     }
   }
-  async function loadOptions(more) {
-    if (more && S.usingSeed && seedApi()) { hydrateOptionsFromSeed(); return; }
-    const data = await request('/points' + query({ limit: PAGE_SIZE, cursor: more ? S.optionCursor : '' }));
-    if (!Array.isArray(data.items)) throw fail('测点接口缺少 items，无法加载选项');
-    accept(data);
-    if (!more) S.options.clear();
-    data.items.forEach(p => { S.points.set(p.id, p); S.options.add(p.id); });
-    S.optionCursor = data.nextCursor || null; S.optionTotal = data.total; S.optionsLoaded = true;
+  function invalidateOptions() {
+    optionsFlight = null;
+    optionError = '';
+    S.options.clear(); S.optionsLoaded = S.allPointsLoaded = false;
+    S.optionTotal = S.optionCursor = null;
   }
-  function refresh(options) {
+  function loadOptions(more = false) {
+    if (optionsFlight) return optionsFlight;
+    const cursor = more ? S.optionCursor : '';
+    const current = () => optionsFlight === flight;
+    const flight = request('/points' + query({ limit: PAGE_SIZE, cursor }), null, current).then(data => {
+      if (!current()) return;
+      if (!Array.isArray(data.items)) throw fail('测点接口缺少 items，无法加载选项');
+      accept({ configs: data.configs });
+      if (!more) S.options.clear();
+      data.items.forEach(p => {
+        const known = S.points.get(p.id);
+        if (!known || known.revision < p.revision) S.points.set(p.id, p);
+        S.options.add(p.id);
+      });
+      S.optionCursor = data.nextCursor || null; S.optionTotal = data.total; S.optionsLoaded = true;
+      optionError = '';
+      // 后到的选项只更新下拉框，不覆盖用户尚未提交的筛选和登记内容。
+      const filter = S.root.querySelector('#ot-filter-form select[name="pointId"]');
+      if (filter) {
+        const id = filter.value ?? S.filters.pointId;
+        filter.innerHTML = pointOptions(id, S.filters.unit).replace(option('', '请选择已登记测点', id), option('', '全部测点', id));
+      }
+      if (S.draft?.type === 'record') {
+        const select = S.root.querySelector('#ot-entry-form select[name="pointId"]');
+        if (select) select.innerHTML = pointOptions(S.draft.data.pointId, '', !S.draft.original);
+        renderRecordContext();
+      }
+      if (seedApi()) renderToolbar();
+    }).catch(e => {
+      if (current()) optionError = e.message;
+    }).finally(() => {
+      if (current()) { optionsFlight = null; renderOptionStatus(); }
+    });
+    optionsFlight = flight;
+    return flight;
+  }
+  function invalidateReads() {
+    ++S.epoch;
+    refreshFlight = summaryFlight = null;
+    S.summary = null;
+    summaryPending = S.busy = false;
+  }
+  function refresh(options = {}) {
+    if (options.force) {
+      invalidateReads();
+      if (S.usingSeed || options.invalidateOptions || !optionsFlight || S.optionsLoaded) invalidateOptions();
+    }
     if (!init() || !active()) return Promise.resolve();
     if (!core()) { renderSync(); return Promise.resolve(); }
     const snapshot = { filters: Object.assign({}, S.filters), tubeCode: S.tubeCode, tab: S.tab, cursor: S.cursor };
     const key = JSON.stringify(snapshot);
-    if (!options?.force && refreshFlight && refreshFlight.key === key) return refreshFlight.promise;
-    const flight = { key, promise: null };
+    if (refreshFlight?.key === key) return refreshFlight.promise;
+    const flight = { key, epoch: ++S.epoch };
     refreshFlight = flight;
-    // Publish the promise before starting requests so concurrent entry points share it.
-    flight.promise = Promise.resolve().then(() => performRefresh(snapshot, flight.epoch)).finally(() => {
+    flight.promise = Promise.resolve().then(() => performRefresh(snapshot, flight.epoch, options.reuse)).finally(() => {
       if (refreshFlight === flight) refreshFlight = null;
     });
-    // Supersede older work immediately, including work queued in the same turn.
-    flight.epoch = ++S.epoch;
     return flight.promise;
   }
   function canFallbackToSeed(err) {
@@ -352,81 +408,150 @@
     if (!err) return true;
     return err.status === 0 || err.status === 404 || /未返回有效 JSON|无法连接共享服务/.test(String(err.message || ''));
   }
-  async function performRefresh(snapshot, epoch) {
-    if (epoch !== S.epoch) return;
-    const tab = snapshot.tab, cursor = snapshot.cursor, tubeCode = snapshot.tubeCode;
-    S.busy = true; S.error = ''; renderSync();
+  async function readSummary(scope, current) {
+    if (S.usingSeed) {
+      // 重新探测共享库时，预置测点和数量均不能视为共享数据。
+      invalidateOptions(); S.points.clear(); S.configs.clear(); S.records.clear();
+      S.usingSeed = S.serverEmpty = false;
+    }
+    const options = S.optionsLoaded ? null : loadOptions();
+    let data, serverEmpty = false;
     try {
-      const q = filterQuery(snapshot.filters);
-      let data, useSeedNow = false;
-      try {
-        // 预置选项的数量不能用来判断共享库是否仍为空。
-        if ((!S.optionsLoaded || S.usingSeed) && !optionsFlight) optionsFlight = loadOptions(false).finally(() => { optionsFlight = null; });
-        const res = await Promise.all([request('/summary' + query(Object.assign({}, q, { tubeCode }))), optionsFlight]);
-        data = res[0];
-        if (seedApi() && S.optionTotal === 0 && Array.isArray(data?.byPoint) && data.byPoint.length === 0) {
-          S.serverEmpty = true;
-          useSeedNow = true;
-        } else {
-          S.serverEmpty = false;
-          S.usingSeed = false;
-        }
-      } catch (remoteErr) {
-        if (!canFallbackToSeed(remoteErr)) throw remoteErr;
-        S.serverEmpty = false;
-        useSeedNow = true;
-      }
-      if (epoch !== S.epoch) return;
-      if (useSeedNow) {
-        S.usingSeed = true;
-        hydrateOptionsFromSeed();
-        data = buildSeedSummary(q, tubeCode);
-      }
+      data = await request('/summary' + query(scope), null, current);
+    } catch (e) {
+      if (!canFallbackToSeed(e)) throw e;
+    }
+    if (!current()) return;
+    if (data) {
       if (!data.summary || !Array.isArray(data.byPoint)) throw fail('统计接口缺少 summary / byPoint，未显示未确认的数据');
-      if (tubeCode) {
-        if (!data.tubeEvidence || data.tubeEvidence.errors?.length) throw fail((data.tubeEvidence?.errors || ['管段摘要未返回，不能使用全厂统计替代']).join('；'));
-        data.summary = data.tubeEvidence.summary;
-        data.byPoint = data.tubeEvidence.points;
+      if (seedApi() && !data.byPoint.length) {
+        // 只有空结果需要等待全库测点数量，筛选无匹配不能冒充空库。
+        await options;
+        if (!current()) return;
+        serverEmpty = S.optionsLoaded && S.optionTotal === 0;
       }
-      const nextScope = { ...q, tubeCode };
-      if (JSON.stringify(nextScope) !== JSON.stringify(summaryScope)) { hiddenTimelinePoints.clear(); queryPanel = ''; }
-      summaryScope = nextScope;
-      S.summary = data;
-      data.byPoint.forEach(row => { if (row.point) S.points.set(row.point.id, row.point); (row.configs || []).forEach(c => S.configs.set(c.id, c)); });
-      if (tab === 'points') {
-        const list = S.usingSeed ? buildSeedPointsPage(q, cursor) : await request('/points' + query({ unit: q.unit, sys: q.sys, q: q.q, cursor, limit: PAGE_SIZE }));
-        if (epoch !== S.epoch) return;
-        if (!Array.isArray(list.items)) throw fail('测点列表响应不完整');
-        accept(list); list.items.forEach(p => S.points.set(p.id, p)); S.list = list;
-      } else if (tab === 'records') {
-        let list;
-        if (S.usingSeed) {
-          list = buildSeedRecordsPage(q, cursor);
-        } else {
-          let ids = q.pointId;
-          if (q.q) {
-            // records 不支持 q：以不带 tubeCode 的服务端筛选结果确定 pointId，绝不以选项缓存截断记录。
-            const searchData = tubeCode ? await request('/summary' + query(q)) : data;
-            if (epoch !== S.epoch) return;
-            const matching = searchData.byPoint.map(row => row.point.id).filter(id => !ids || id === ids);
-            if (matching.length > 100) throw fail('关键词匹配超过 100 个测点，请缩小搜索或选择单个测点后查看记录');
-            if (!matching.length) list = { items: [], total: 0, nextCursor: null };
-            else { ids = matching.join(','); list = await request('/records' + query({ unit: q.unit, sys: q.sys, pointId: ids, from: q.from, to: q.to, cursor, limit: PAGE_SIZE, includeVoid: 'true' })); }
-          } else list = await request('/records' + query({ unit: q.unit, sys: q.sys, pointId: ids, from: q.from, to: q.to, cursor, limit: PAGE_SIZE, includeVoid: 'true' }));
+    }
+    if (!data || serverEmpty) data = buildSeedSummary(scope, scope.tubeCode);
+    // 保留管段过滤前的完整匹配集，记录关键词查询不受管段和选项分页影响。
+    if (scope.q) data.matchingIds = data.byPoint.map(row => row.point.id).filter(id => !scope.pointId || id === scope.pointId);
+    if (scope.tubeCode) {
+      const evidence = data.tubeEvidence;
+      if (!evidence?.summary || !Array.isArray(evidence.points) || evidence.errors?.length) throw fail(evidence?.errors?.join('；') || '管段摘要未返回，不能使用全厂统计替代');
+      data.summary = evidence.summary; data.byPoint = evidence.points;
+    }
+    if (data.fromSeed) data.serverEmpty = serverEmpty;
+    return data;
+  }
+  function loadSummary(scope) {
+    const key = JSON.stringify(scope);
+    if (summaryFlight?.key === key) return summaryFlight.promise;
+    const flight = { key };
+    summaryFlight = flight;
+    const current = () => summaryFlight === flight;
+    flight.promise = readSummary(scope, current).finally(() => { if (current()) summaryFlight = null; });
+    return flight.promise;
+  }
+  function loadPage(tab, cursor, q, current) {
+    if (tab === 'points') {
+      const params = { unit: q.unit, sys: q.sys, q: q.q, cursor, limit: PAGE_SIZE };
+      return S.usingSeed ? buildSeedPointsPage(params, cursor) : request('/points' + query(params), null, current);
+    }
+    if (S.usingSeed) return buildSeedRecordsPage(q, cursor);
+    let pointId = q.pointId;
+    if (q.q) {
+      const ids = S.summary.matchingIds;
+      if (ids.length > 100) throw fail('关键词匹配超过 100 个测点，请缩小搜索或选择单个测点后查看记录');
+      if (!ids.length) return { items: [], total: 0, nextCursor: null };
+      pointId = ids.join(',');
+    }
+    return request('/records' + query({ unit: q.unit, sys: q.sys, pointId, from: q.from, to: q.to, cursor, limit: PAGE_SIZE, includeVoid: 'true' }), null, current);
+  }
+  async function performRefresh(snapshot, epoch, reuse) {
+    const current = () => epoch === S.epoch;
+    if (!current()) return;
+    const { tab, cursor, tubeCode } = snapshot;
+    const hasPage = tab !== 'analysis';
+    S.error = ''; S.list = S.next = S.total = null;
+    let q;
+    try { q = filterQuery(snapshot.filters); }
+    catch (e) {
+      invalidateReads(); S.error = e.message;
+      renderSync(); renderContent(); return;
+    }
+    const scope = { ...q, tubeCode };
+    const changed = JSON.stringify(scope) !== JSON.stringify(summaryScope);
+    const age = Date.now() - summaryAt;
+    if (changed || age < 0 || age >= SUMMARY_TTL_MS || (S.usingSeed && !reuse)) S.summary = null;
+    if (changed) { hiddenTimelinePoints.clear(); queryPanel = ''; }
+    summaryPending = !S.summary;
+    S.busy = hasPage || summaryPending;
+    // 记录关键词依赖全量匹配 ID，其他列表可直接按筛选条件分页。
+    const dependsOnSummary = tab === 'records' && !!q.q;
+    let summaryError = '', pageError = '';
+    function paint(content) {
+      S.error = [summaryError, pageError].filter(Boolean).join('；');
+      renderSync();
+      if (content) renderContent();
+    }
+    function showPage(list) {
+      if (!Array.isArray(list.items)) throw fail(tab === 'points' ? '测点列表响应不完整' : '记录列表响应不完整');
+      accept(list);
+      const entries = tab === 'points' ? S.points : S.records;
+      list.items.forEach(item => entries.set(item.id, item));
+      S.list = list; S.next = list.nextCursor || null; S.total = list.total;
+      pageError = '';
+    }
+    async function refreshPage() {
+      const seed = S.usingSeed;
+      const valid = () => current() && seed === S.usingSeed;
+      try {
+        const list = await loadPage(tab, cursor, q, valid);
+        if (!valid()) return;
+        showPage(list);
+      } catch (e) {
+        if (!valid()) return;
+        pageError = '列表读取失败：' + e.message;
+      }
+      S.busy = false;
+      paint(true);
+    }
+    async function refreshSummary() {
+      try {
+        const data = await loadSummary(scope);
+        if (!current()) return;
+        if (data.fromSeed) {
+          // 远端分页可能先返回或仍在途。切换来源时整页替换，禁止混用。
+          invalidateOptions(); S.points.clear(); S.configs.clear(); S.records.clear();
+          S.usingSeed = true; S.serverEmpty = data.serverEmpty;
+          hydrateOptionsFromSeed();
         }
-        if (epoch !== S.epoch) return;
-        if (!Array.isArray(list.items)) throw fail('记录列表响应不完整');
-        S.list = list;
-        accept(list); list.items.forEach(r => S.records.set(r.id, r));
+        data.byPoint.forEach(row => {
+          if (row.point && !(S.points.get(row.point.id)?.revision > row.point.revision)) S.points.set(row.point.id, row.point);
+          (row.configs || []).forEach(c => S.configs.set(c.id, c));
+        });
+        summaryScope = scope; S.summary = data; summaryAt = Date.now();
+      } catch (e) {
+        if (!current()) return;
+        summaryError = '累计读取失败：' + e.message;
       }
-      S.next = S.tab === 'analysis' ? null : S.list.nextCursor || null; S.total = S.tab === 'analysis' ? data.byPoint.length : S.list.total;
-      renderFilters(); renderToolbar(); renderContent();
-      if (S.draft && S.draft.type === 'record') renderRecordContext();
-    } catch (e) { if (epoch !== S.epoch) return; S.error = e.message; S.summary = null; S.list = null; renderContent(); }
-    finally { if (epoch === S.epoch) { S.busy = false; renderSync(); renderContent(); } }
+      summaryPending = false;
+      if (!hasPage || (dependsOnSummary && !S.summary)) S.busy = false;
+      if (!reuse || changed || S.usingSeed) renderFilters();
+      renderToolbar();
+      if (S.draft?.type === 'record') renderRecordContext();
+      if (hasPage && S.summary && (dependsOnSummary || S.usingSeed)) return refreshPage();
+      paint(!hasPage || dependsOnSummary || (tab === 'points' && S.list && S.summary));
+    }
+    if (!hasPage && S.summary) { paint(true); return; }
+    paint(true);
+    const summaryTask = summaryPending ? refreshSummary() : null;
+    const pageTask = hasPage && (!dependsOnSummary || !summaryTask) ? refreshPage() : null;
+    // 两个请求已并行发出。摘要回退预置库时已重建列表，无需等待被替换的远端分页。
+    if (summaryTask) await summaryTask;
+    if (pageTask && current() && !(summaryTask && S.usingSeed)) await pageTask;
   }
   function resetPage() { S.cursor = ''; S.page = 0; S.stack = []; S.next = null; S.list = null; }
-  function selectTab(tab) { if (!['analysis', 'points', 'records'].includes(tab) || tab === S.tab) return; if (S.import) { S.import = null; renderForm(); } S.tab = tab; queryPanel = ''; resetPage(); renderToolbar(); renderContent(); refresh(); }
+  function selectTab(tab) { if (!['analysis', 'points', 'records'].includes(tab) || tab === S.tab) return; if (S.import) { S.import = null; renderForm(); } S.tab = tab; queryPanel = ''; resetPage(); renderToolbar(); renderContent(); refresh({ reuse: true }); }
   function summaryRow(id) { return S.summary && S.summary.byPoint.find(row => row.point && row.point.id === id); }
   function empty(message, label, name) { return '<div class="ot-empty"><strong>' + esc(message) + '</strong><p>这里只展示真实登记的数据，不生成示例测点、限值或映射。</p>' + (label ? action(label, name, null, 'btn-primary') : '') + '</div>'; }
   function pager(total, next) { return '<div class="ot-pager"><span>第 ' + (S.page + 1) + ' 页' + (finite(total) ? ' · 共 ' + count(total) + ' 条' : '') + ' · 每页 ' + PAGE_SIZE + ' 条</span><div><button type="button" class="btn" data-action="prev"' + (S.page === 0 || S.busy ? ' disabled' : '') + '>上一页</button><button type="button" class="btn" data-action="next"' + (!next || S.busy ? ' disabled' : '') + '>下一页</button></div></div>'; }
@@ -1336,7 +1461,7 @@
       S.allPointsLoaded = false; S.optionsLoaded = false;
       window.dispatchEvent(new window.CustomEvent('bt-temperature-changed', { detail: { entity: 'import', kind: imp.kind } }));
       resetPage();
-      await refresh({ force: true });
+      await refresh({ force: true, invalidateOptions: true });
     } catch (e) {
       imp.error = e.message || String(e);
     } finally {
@@ -1419,7 +1544,7 @@
   function onInput(event) { if (event.target.tagName === 'SELECT' || event.target.type === 'checkbox') return; captureInput(event.target, false); }
   function onChange(event) {
     const pointId = event.target.dataset?.timePoint;
-    if (pointId && timeline) {
+    if (pointId && timeline && S.summary && !S.busy) {
       if (event.target.checked) hiddenTimelinePoints.delete(pointId); else hiddenTimelinePoints.add(pointId);
       timelineSelection = null; timeline = currentTimeline(S.summary.byPoint);
       S.root.querySelector('#ot-time-view').innerHTML = renderTimeline(timeline);
@@ -1514,7 +1639,7 @@
       S.saving = false; clearDraft(); resetPage();
       if (d.type === 'point') { S.tab = 'points'; S.filters = { unit: '', sys: '', pointId: '', q: '', from: '', to: '' }; renderToolbar(); }
       window.dispatchEvent(new window.CustomEvent('bt-temperature-changed', { detail: { entity: d.type, id: result.item && result.item.id, requestId: d.pending.requestId } }));
-      await refresh({ force: true });
+      await refresh({ force: true, invalidateOptions: true });
     } catch (e) {
       S.formErrors = [e.message];
       if (e.details && Array.isArray(e.details.errors)) S.formErrors.push(...e.details.errors);
@@ -1567,7 +1692,7 @@
     if (S.saving && !['tube', 'drawings'].includes(name)) return;
     if (S.import && S.import.busy && !['closeImport'].includes(name)) return;
     try {
-      if (name === 'refresh') { if (!core()) { renderSync(); return; } renderFilters(); await refresh({ force: true }); }
+      if (name === 'refresh') { if (!core()) { renderSync(); return; } renderFilters(); await refresh({ force: true, invalidateOptions: true }); }
       else if (name === 'syncIplat') await syncIplatToServer();
       else if (name === 'queryPanel' && S.tab === 'analysis' && !S.busy && Object.hasOwn(QUERY_PANELS, id)) {
         queryPanel = queryPanel === id ? '' : id;
@@ -1618,10 +1743,10 @@
       }
       else if (name === 'reset') { analysisView = 'overview'; queryPanel = ''; S.filters = { unit: '', sys: '', pointId: '', q: '', from: '', to: '' }; S.tubeCode = ''; resetPage(); renderFilters(); await refresh(); }
       else if (name === 'clearTube') { S.tubeCode = ''; resetPage(); renderFilters(); await refresh(); }
-      else if (name === 'moreOptions') { if (!S.optionCursor) return; button.disabled = true; await loadOptions(true); renderFilters(); if (S.draft && S.draft.type === 'record') renderForm(); }
+      else if (name === 'moreOptions') { if (!S.optionCursor && !optionError) return; button.disabled = true; await loadOptions(!!S.optionCursor); }
       else if (name === 'next' || name === 'prev') {
         if (S.tab === 'analysis') { const total = S.summary ? S.summary.byPoint.length : 0; S.page = Math.max(0, Math.min(Math.ceil(total / PAGE_SIZE) - 1, S.page + (name === 'next' ? 1 : -1))); renderContent(); }
-        else { if (name === 'next' && S.next) { S.stack.push(S.cursor); S.cursor = S.next; S.page += 1; } else if (name === 'prev' && S.stack.length) { S.cursor = S.stack.pop(); S.page -= 1; } await refresh(); }
+        else { if (name === 'next' && S.next) { S.stack.push(S.cursor); S.cursor = S.next; S.page += 1; } else if (name === 'prev' && S.stack.length) { S.cursor = S.stack.pop(); S.page -= 1; } else return; await refresh({ reuse: true }); }
       }
       else if (name === 'newPoint') openDraft('point');
       else if (name === 'importPoints') await startImport('points');

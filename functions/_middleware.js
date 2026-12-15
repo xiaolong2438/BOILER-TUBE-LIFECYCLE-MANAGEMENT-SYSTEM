@@ -1,21 +1,7 @@
-import { getSession } from './api/auth/_shared.mjs';
+import { getSession, jsonResponse, withSession } from './api/auth/_shared.mjs';
 
-const PUBLIC_PATHS = new Set(['/login', '/login.html', '/api/auth/login', '/api/auth/logout']);
+const PUBLIC_AUTH_PATHS = new Set(['/api/auth/login', '/api/auth/logout']);
 const PUBLIC_PREFIXES = ['/assets/'];
-
-function jsonResponse(payload, init = {}) {
-  return new Response(JSON.stringify(payload), {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      ...(init.headers || {})
-    }
-  });
-}
-
-function wantsJson(pathname) {
-  return pathname.startsWith('/api/');
-}
 
 export async function onRequest(context) {
   const { env, request, next } = context;
@@ -25,10 +11,17 @@ export async function onRequest(context) {
 
   // 公开路径（静态资源、登录/登出接口）不需要会话信息：
   // 先放行，避免浏览器带 cookie 请求每个资源时都查一次 D1。
-  if(!isLoginPage && (PUBLIC_PATHS.has(pathname) || PUBLIC_PREFIXES.some(prefix => pathname.startsWith(prefix)))) {
-    return next();
+  if(PUBLIC_PREFIXES.some(prefix => pathname.startsWith(prefix))) return next();
+  if(PUBLIC_AUTH_PATHS.has(pathname)) {
+    const response = await next();
+    const result = new Response(response.body, response);
+    result.headers.set('Cache-Control', 'no-store');
+    return result;
   }
 
+  const isApi = pathname.startsWith('/api/');
+  const timed = isApi && (request.method === 'GET' || request.method === 'HEAD');
+  const start = timed ? performance.now() : 0;
   const session = await getSession(env, request);
 
   // 登录页：已登录直接回首页，未登录正常展示
@@ -38,10 +31,22 @@ export async function onRequest(context) {
   }
 
   if(session) {
-    return next();
+    if(!isApi) return next();
+    if(!timed) return withSession(context, session);
+    const authenticated = performance.now();
+    const response = await withSession(context, session);
+    const end = performance.now();
+    // Preserve the body stream and downstream metrics, including db and compute.
+    const result = new Response(response.body, response);
+    result.headers.append('Server-Timing', [
+      `auth;dur=${(authenticated - start).toFixed(2)}`,
+      `handler;dur=${(end - authenticated).toFixed(2)}`,
+      `total;dur=${(end - start).toFixed(2)}`
+    ].join(', '));
+    return result;
   }
 
-  if(wantsJson(pathname)) {
+  if(isApi) {
     return jsonResponse({ error: 'Unauthorized' }, { status: 401 });
   }
 

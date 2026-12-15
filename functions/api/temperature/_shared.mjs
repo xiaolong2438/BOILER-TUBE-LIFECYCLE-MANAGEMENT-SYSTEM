@@ -21,13 +21,20 @@ export function endpoint(fn) {
     try {
       if (!context.env?.DB?.prepare || !context.env.DB.batch) fail(503, 'DATABASE_UNAVAILABLE', '超温数据库未配置');
       const authorization = await authorizeSession(context.env, context.request, {
+        data: context.data,
         write: !['GET', 'HEAD'].includes(context.request.method.toUpperCase())
       });
       if (authorization.response) return authorization.response;
       const session = authorization.session;
       Object.assign(work, { db: context.env.DB, actor: session.username, now: Date.now() });
+      const start = performance.now();
       const result = await fn(work);
-      return jsonResponse(result, { headers: { 'Cache-Control': 'no-store' } });
+      const headers = { 'Cache-Control': 'no-store' };
+      if (work.dbMs !== undefined) {
+        const compute = Math.max(0, performance.now() - start - work.dbMs);
+        headers['Server-Timing'] = `db;dur=${work.dbMs.toFixed(2)}, compute;dur=${compute.toFixed(2)}`;
+      }
+      return jsonResponse(result, { headers });
     } catch (error) {
       // The identical request may commit after the first idempotency lookup
       // but before snapshot validation (not just while committing the batch).
@@ -204,28 +211,19 @@ export function filters(request) {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail(400, 'INVALID_LIMIT', 'limit必须为1至100');
   return { url, unit, pointIds, sys: text(p.get('sys') ?? undefined, 'sys', 100), q: text(p.get('q') ?? undefined, 'q', 200).toLowerCase(), from, to, installedAt, active: flag('active', undefined), includeVoid: flag('includeVoid', false), limit, tubeCode: text(p.get('tubeCode') ?? undefined, 'tubeCode', 200) };
 }
-export function selectPoints(data, filter) {
-  const systemPoints = filter.sys ? new Set(data.configs.filter(config => config.regions.some(region => region.sys === filter.sys)).map(config => config.pointId)) : null;
-  return data.points.filter(point => (!filter.unit || point.unit === filter.unit) && (!filter.pointIds.length || filter.pointIds.includes(point.id)) && (!systemPoints || systemPoints.has(point.id)) && (filter.active === undefined || point.active === filter.active) && (!filter.q || [point.id, point.tag, point.name, point.location].some(value => String(value || '').toLowerCase().includes(filter.q))));
-}
-export function selectRecords(data, points, filter) {
-  const ids = new Set(points.map(point => point.id));
-  const cfgs = new Map(data.configs.map(config => [config.id, config]));
-  return data.records.filter(record => ids.has(record.pointId) && (filter.includeVoid || record.status === 'active') && (!filter.sys || cfgs.get(record.configId)?.regions.some(region => region.sys === filter.sys)) && (filter.to === undefined || record.startAt < filter.to) && (filter.from === undefined || (record.kind === 'observation' ? record.startAt >= filter.from : record.endAt === null || record.endAt > filter.from)));
-}
-export async function paginate(items, filter, history = false) {
+export async function pagination(filter, history = false) {
   const scope = await digest({ path: filter.url.pathname, query: [...filter.url.searchParams.entries()].filter(([key]) => key !== 'cursor' && key !== 'limit').sort() });
   let cursor;
   const raw = filter.url.searchParams.get('cursor');
   if (raw) {
     try { cursor = JSON.parse(atob(raw.replace(/-/g, '+').replace(/_/g, '/'))); } catch { fail(400, 'INVALID_CURSOR', '分页游标无效'); }
-    if (cursor?.v !== 1 || cursor.scope !== scope || !ID_PATTERN.test(cursor.id || '') || (history && !Number.isSafeInteger(cursor.at))) fail(400, 'INVALID_CURSOR', '分页游标与筛选条件不匹配');
+    if (cursor?.v !== 1 || cursor.scope !== scope || typeof cursor.id !== 'string' || !ID_PATTERN.test(cursor.id) || (history && !Number.isSafeInteger(cursor.at))) fail(400, 'INVALID_CURSOR', '分页游标与筛选条件不匹配');
   }
-  const compareId = (a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  const sorted = [...items].sort(history ? (a, b) => b.at - a.at || -compareId(a, b) : compareId);
-  const rest = cursor ? sorted.filter(item => history ? item.at < cursor.at || (item.at === cursor.at && item.id < cursor.id) : item.id > cursor.id) : sorted;
-  const page = rest.slice(0, filter.limit);
-  const last = page[page.length - 1];
-  const nextCursor = rest.length > filter.limit ? btoa(JSON.stringify({ v: 1, scope, id: last.id, ...(history ? { at: last.at } : {}) })).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_') : null;
-  return { items: page, nextCursor, total: items.length };
+  function finish(items, total) {
+    const page = items.slice(0, filter.limit);
+    const last = page[page.length - 1];
+    const nextCursor = items.length > filter.limit ? btoa(JSON.stringify({ v: 1, scope, id: last.id, ...(history ? { at: last.at } : {}) })).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_') : null;
+    return { items: page, nextCursor, total };
+  }
+  return { cursor, finish };
 }

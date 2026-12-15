@@ -1,4 +1,5 @@
-import { endpoint, readWrite, snapshot, object, text, id, newId, boolean, epoch, fail, stmt, guard, pointGuard, audit, commit, findPoint, checkRevision, validateCore, core, filters, selectPoints, paginate } from './_shared.mjs';
+import { endpoint, readWrite, snapshot, object, text, id, newId, boolean, epoch, fail, stmt, guard, pointGuard, audit, commit, findPoint, checkRevision, validateCore, core, filters } from './_shared.mjs';
+import { queryPage } from './_queries.mjs';
 
 const TYPES = new Set(['tube_wall', 'header_wall', 'steam', 'flue', 'other']);
 function pointTag(value, fallback) {
@@ -53,13 +54,7 @@ function tagGuard(db, point) {
   // case-insensitive, including when another client commits after our snapshot.
   return guard(db, 'NOT EXISTS (SELECT 1 FROM temperature_points WHERE unit = ? AND UPPER(tag) = UPPER(?) AND id <> ?)', [point.unit, point.tag, point.id]);
 }
-export const listPoints = endpoint(async context => {
-  const filter = filters(context.request);
-  const data = await snapshot(context.db);
-  const page = await paginate(selectPoints(data, filter), filter);
-  const ids = new Set(page.items.map(item => item.id));
-  return { ...page, configs: data.configs.filter(config => ids.has(config.pointId)).sort((a, b) => a.effectiveFrom - b.effectiveFrom || a.revision - b.revision), serverTime: context.now };
-});
+export const listPoints = endpoint(context => queryPage(context, filters(context.request)));
 export const createPoints = endpoint(async context => {
   const tx = await readWrite(context);
   if (tx.previous) return tx.previous;
