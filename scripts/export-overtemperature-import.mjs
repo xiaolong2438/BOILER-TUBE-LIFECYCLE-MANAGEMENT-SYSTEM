@@ -132,6 +132,20 @@ const recordSimulation = parser.evaluateReport(recordCheck.items, {
 mkdirSync(outDir, { recursive: true });
 writeFileSync(resolve(outDir, '01-测点台账.csv'), toCsv(pointHeaders, pointRows), 'utf8');
 writeFileSync(resolve(outDir, '02-超温区间明细.csv'), toCsv(recordHeaders, recordRows), 'utf8');
+const supplements = new Map();
+for (const [index, record] of snapshot.records.entries()) {
+  const match = /^AFOL0203 补录 (\d{4}-\d{2})｜/.exec(record.note || '');
+  if (!match) continue;
+  const row = recordRows[index];
+  const unit = /^DCS([12])_/.exec(row[0]);
+  if (!unit) throw new Error('补录事件未匹配机组');
+  const file = `补录-${match[1]}-${unit[1]}号机.csv`;
+  if (!supplements.has(file)) supplements.set(file, []);
+  supplements.get(file).push(row);
+}
+for (const [file, rows] of supplements) {
+  writeFileSync(resolve(outDir, file), toCsv(recordHeaders, rows), 'utf8');
+}
 writeFileSync(resolve(outDir, '超温数据快照.json'), JSON.stringify(jsonSnapshot, null, 2), 'utf8');
 
 const pointErrors = pointCheck.errors.length;

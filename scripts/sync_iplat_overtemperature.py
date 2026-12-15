@@ -209,7 +209,74 @@ def load_monthly_afol00_totals(iplat_dir: Path) -> dict[str, int]:
     return totals
 
 
-def extract_all(iplat_dir: Path) -> dict:
+def supplement_report(payloads: dict, report: Path, monthly_dir: Path) -> dict:
+    """按报表月逐点逐班对账，全部通过后仅追加缺失的真实区间。"""
+    snapshot = json.loads(report.read_text('utf-8'))
+    month = snapshot['month']
+    if not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])', month):
+        raise ValueError('无效的报表月份')
+    official = json.loads((monthly_dir / f'{month}.json').read_text('utf-8'))
+    if official['month'] != month or official.get('current_month'):
+        raise ValueError('请使用同月的已结月报')
+    expected = {(short_tag(row['tag']), shift): value['seconds']
+                for row in official['rows'] if str(row['unit']) in payloads
+                for shift, value in row['shifts'].items() if value['seconds']}
+    existing = {}
+    for payload in payloads.values():
+        for row in payload['rows']:
+            event = dict(zip(payload['columns'], row))
+            existing[short_tag(event['tag']), event['start'], event['end']] = event
+
+    first = datetime.strptime(month, '%Y-%m').replace(tzinfo=CST)
+    next_month = (first + timedelta(days=32)).replace(day=1)
+    start_min = int(first.timestamp() * 1000)
+    start_max = int((next_month + timedelta(days=1)).timestamp() * 1000)
+    totals = {}
+    pending = {}
+    seen = set()
+    for row in snapshot['rows']:
+        item = dict(zip(snapshot['columns'], row, strict=True))
+        tag = short_tag(item['tag'])
+        if not re.fullmatch(r'DCS[1-4]_[A-Z0-9_]+', tag):
+            raise ValueError('无效的报表点位')
+        unit = tag[3]
+        if unit not in payloads:
+            continue
+        item['tag'] = tag
+        start, end = item['start'], item['end']
+        key = (tag, start, end)
+        clock = datetime.strptime(item['total_duration'], '%H:%M:%S')
+        seconds = clock.hour * 3600 + clock.minute * 60 + clock.second
+        # 跨月记录按报表月份对账，保留原始起止时间。
+        start_ms = parse_cst_ms(start)
+        if (key in seen or item['type'] != '越高限' or seconds <= 0
+                or not start_min <= start_ms < start_max
+                or parse_cst_ms(end) - start_ms != seconds * 1000):
+            raise ValueError(f'重复或无效区间：{tag} {start}')
+        seen.add(key)
+        for field in ('limit', 'peak', 'mean'):
+            item[field] = float(item[field])
+            if not math.isfinite(item[field]):
+                raise ValueError(f'报表温度无效：{tag} {start}')
+        if item['peak'] < item['limit']:
+            raise ValueError(f'峰值低于限值：{tag} {start}')
+        group = (tag, item['shift'])
+        totals[group] = totals.get(group, 0) + seconds
+        if key in existing:
+            if any(existing[key][k] != item[k] for k in ('shift', 'limit', 'peak', 'mean', 'type')):
+                raise ValueError(f'与上游事件冲突：{tag} {start}')
+        else:
+            pending[key] = item
+
+    if not totals or totals != expected:
+        raise ValueError('明细与 AFOL00 逐点逐班时长不符')
+    for item in pending.values():
+        payload = payloads[item['tag'][3]]
+        payload['rows'].append([item.get(k) for k in payload['columns']])
+    return {key: f'AFOL0203 补录 {month}' for key in pending}
+
+
+def extract_all(iplat_dir: Path, report: Path | None = None) -> dict:
     groups_path = iplat_dir / "data" / "steam_water_wall_temp_groups.json"
     ev_u1_path = iplat_dir / "data" / "overtemp" / "events_u1.json"
     ev_u2_path = iplat_dir / "data" / "overtemp" / "events_u2.json"
@@ -219,6 +286,9 @@ def extract_all(iplat_dir: Path) -> dict:
     groups_data = json.loads(groups_path.read_text("utf-8"))
     ev_u1 = json.loads(ev_u1_path.read_text("utf-8"))
     ev_u2 = json.loads(ev_u2_path.read_text("utf-8"))
+    sources = {}
+    if report is not None:
+        sources = supplement_report({'1': ev_u1, '2': ev_u2}, report, ev_u1_path.parent / 'monthly')
     afol00_totals = load_monthly_afol00_totals(iplat_dir)
 
     # 先扫描真实事件里的限值与描述，确保 100% 与报表实际定值一致
@@ -439,7 +509,8 @@ def extract_all(iplat_dir: Path) -> dict:
             if rec_id in seen_rec_ids:
                 continue
             seen_rec_ids.add(rec_id)
-            note_parts = [f"iplat_hourly AFOL0203｜{ev['over_type']}"]
+            source = sources.get((ev['tag'], ev['start_str'], ev['end_str']))
+            note_parts = [f"{source or 'iplat_hourly AFOL0203'}｜{ev['over_type']}"]
             if ev["shift"]:
                 note_parts.append(f"班组：{ev['shift']}")
             if ev["mean"] is not None:
@@ -475,6 +546,7 @@ def extract_all(iplat_dir: Path) -> dict:
                 round(ev["mean"], 2) if ev["mean"] is not None else None,
                 s_idx,
                 rec_id,
+                *([source] if source else []),
             ])
 
     months_sorted = sorted(all_months)
@@ -576,7 +648,7 @@ def write_seed_js(bundle: dict) -> None:
       var r = RAW.records[j];
       var pt = points[r[0]], cfg = configs[r[0]];
       var shift = SHIFTS[r[5]] || '';
-      var note = 'iplat_hourly AFOL0203｜越高限' +
+      var note = (r[7] || 'iplat_hourly AFOL0203') + '｜越高限' +
         (shift ? '｜班组：' + shift : '') +
         (r[4] !== null ? '｜均值：' + r[4] + '℃' : '') +
         (cfg.limitC !== null ? '｜报表限值：' + cfg.limitC + '℃' : '');
@@ -756,9 +828,10 @@ def write_csv_and_xlsx(bundle: dict) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="同步 iplat_hourly 超温数据至本系统")
     parser.add_argument("--source", type=Path, default=DEFAULT_IPLAT_DIR, help="iplat_hourly 根目录路径")
+    parser.add_argument('--report', type=Path, help='可选的本地 AFOL0203 月报 JSON，按 AFOL00 核对后补缺')
     args = parser.parse_args()
 
-    bundle = extract_all(args.source)
+    bundle = extract_all(args.source, args.report)
     write_seed_js(bundle)
     write_csv_and_xlsx(bundle)
     m = bundle["meta"]
